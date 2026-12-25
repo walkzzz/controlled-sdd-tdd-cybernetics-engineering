@@ -608,6 +608,36 @@ def stage_and_pack(skill_root: Path, out_zip: Path) -> Tuple[bool, Dict[str, Any
                       "contentBytes": total, "zipBytes": out_zip.stat().st_size}
 
 
+def reconcile_version_exists(res: Dict[str, Any], v_s: str, fp: str) -> Dict[str, Any]:
+    """【中】撞 409 时先分「这就是我发的」与「号被别人占了」，再决定要不要升版。
+
+    2026-12-25 实测：发布 1.4.33 成功后，远端搜索索引给出的最新版本竟回落到 1.4.27（非单调）。
+    若 `--mode auto` 据索引判「本地更新」再去发同号，会撞 409；而通用 409 hint 写着
+    「升 version 再发」—— 照做就会产出一个内容不变的空转版本。判断只能靠本机回执的指纹：
+    回执里这个版本号 + 指纹与本次一致 → 已经发过了；版本号相同但指纹不同 → 号被别的内容占了。
+    """
+    if res.get("failure_kind") != "deterministic":
+        return res
+    if res.get("failure_code") not in ("409", "VERSION_EXISTS") and "VERSION_EXISTS" not in str(res.get("detail", "")):
+        return res
+    rcpt = load_receipt() or {}
+    if rcpt.get("version") != v_s:
+        res["hint"] = ("该版本号在平台上已被别的内容占用：升 version 再发（`--auto-bump patch`），"
+                       "不要用同一号硬试")
+        return res
+    if rcpt.get("contentFingerprint") == fp:
+        res["status"] = "already-published"
+        res["reason"] = ("远端 %s 上已是本机这份内容（内容指纹一致，versionId=%s）：无需重发。"
+                         "平台索引可能滞后甚至非单调，以回执为准确认「发过了」"
+                         % (v_s, rcpt.get("versionId")))
+        res["hint"] = "不要重发，也不要为了「让索引看起来对」而升一个空号；等审核走完即可"
+    else:
+        res["status"] = "same-version-different-content"
+        res["hint"] = ("回执里同号但内容指纹不同：远端那份不是本机这份内容。先确认哪边是现行版本，"
+                       "再决定升版（不要直接覆盖重发）")
+    return res
+
+
 def reconcile_retry_collision(res: Dict[str, Any], v_s: str, version: Tuple[int, int, int],
                               attempt_meta: Dict[str, Any], text: str) -> Dict[str, Any]:
     """【中】识别「假失败」：前一次网络断，重试撞 409，而远端其实已是目标版本。
@@ -718,7 +748,11 @@ def do_publish(skill_root: Path, project_root: Path, version: Tuple[int, int, in
                "detail": (out + err)[-1200:], "zip": str(out_zip), "gates": gates}
         # 假失败：前一次尝试网络断了，但平台那边其实已经收下；重试才撞到 409 VERSION_EXISTS。
         # 这时若直接报 failed 并升号重发，就会造出一个空转版本，把「发没发过」搅浑。
-        return reconcile_retry_collision(res, v_s, version, attempt_meta, out + err)
+        res = reconcile_retry_collision(res, v_s, version, attempt_meta, out + err)
+        if res.get("status") == "failed":
+            # 没走到「假失败」情形，也要先把 409 分成「我发的」与「号被占了」，再谈升版。
+            res = reconcile_version_exists(res, v_s, fp)
+        return res
     published = None
     for line in out.splitlines():
         if line.strip().startswith("{"):

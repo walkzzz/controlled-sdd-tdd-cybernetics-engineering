@@ -1367,6 +1367,43 @@ def test_publish_false_failure():
         actual=f"{r1['status']}/{r2['status']}/{one_shot['status']}")
 
 
+def test_version_exists_triage():
+    """PUB-006：409 要先分「这就是我发的」与「号被别的内容占了」，再谈升版。
+
+    2026-12-25 实测：1.4.33 发布成功后，远端搜索索引给的最新版本回落到 1.4.27（非单调）。
+    若 auto 据索引去发同号 → 409；通用 409 hint 写「升 version 再发」，照做就是空转版本。
+    正确裁决只能来自回执：同号 + 同指纹 = 已发过；同号 + 异指纹 = 号被占。
+    """
+    spec = importlib.util.spec_from_file_location("csiv_sp_ve", SKILL / 'scripts/sync_publish.py')
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+    real_load = sp.load_receipt
+    base = {'status': 'failed', 'failure_kind': 'deterministic', 'failure_code': '409',
+            'detail': '{"status": 409, "error": "VERSION_EXISTS"}'}
+    try:
+        sp.load_receipt = lambda: {'version': '1.4.33', 'versionId': 648957,
+                                   'contentFingerprint': 'aaaa1111'}
+        mine = sp.reconcile_version_exists(dict(base), '1.4.33', 'aaaa1111')
+        sp.load_receipt = lambda: {'version': '1.4.33', 'versionId': 648957,
+                                   'contentFingerprint': 'bbbb2222'}
+        other = sp.reconcile_version_exists(dict(base), '1.4.33', 'aaaa1111')
+        sp.load_receipt = lambda: {'version': '1.4.31', 'contentFingerprint': 'cccc3333'}
+        older = sp.reconcile_version_exists(dict(base), '1.4.33', 'aaaa1111')
+        net = sp.reconcile_version_exists(
+            dict(base, failure_kind='retryable', failure_code='network'), '1.4.33', 'aaaa1111')
+    finally:
+        sp.load_receipt = real_load
+    rec('PUB-006', '发布', '409 三态裁决：我发的 / 号被占 / 回执未记该号',
+        mine['status'] == 'already-published' and '无需重发' in mine['reason']
+        and other['status'] == 'same-version-different-content'
+        and older['status'] == 'failed' and '升 version' in older['hint']
+        and net['status'] == 'failed' and net.get('hint') is None,
+        {'same_fp': mine['status'], 'diff_fp': other['status'],
+         'receipt_other_version': older['status'], 'not_409': net['status']},
+        expected='already-published / same-version-different-content / failed(升版) / 非409 不介入',
+        actual=f"{mine['status']}/{other['status']}/{older['status']}/{net['status']}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1381,6 +1418,7 @@ def main():
     test_remote_fallback()
     test_publish_failure_classes()
     test_publish_false_failure()
+    test_version_exists_triage()
     test_license_terms()
     test_line_endings()
     test_retro_close()

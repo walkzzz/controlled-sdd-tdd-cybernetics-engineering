@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.33
+  version: 1.4.34
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.33
+version: 1.4.34
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -44,6 +44,9 @@ version: 1.4.33
    - `retryable`：网络类与 5xx（`WinError 10060`、超时、`502`）。退避 `5s / 15s / 30s`，最多 3 次，任一次成功即止。
    - `unknown`：**不重试**。不认识就不拿平台限流去赌，只报 `detail` 交人判断。
    - `status=published-unconfirmed`（假失败）：第 1 次网络断、重试撞 `409 VERSION_EXISTS`，而远端版本已等于目标版本 —— 平台其实收下了，只是响应丢了。**不要改号重发**（那会凭空造出一个空转版本），改用 `--mode audit` 与 `skillhub install --force` 逐文件核对内容。
+   - `status=already-published`：撞 409，但回执里同号同内容指纹 —— 远端那份就是本机这份，只是响应/索引没回来。**不要重发，也不要为了「让索引看起来对」而升空号**。
+   - `status=same-version-different-content`（撞 409 且回执同号异指纹）：号被别的内容占了，先确认哪边是现行版本再升版，不要覆盖重发。
+   - 索引非单调（2026-12-25 实测：1.4.33 发布成功后索引一度回落到 1.4.27）：`remote_index` 只作参考，**「发过没有」以回执为准**，不要因索引落后而重发同号。
    - 代价记录（2026-12-25）：`400 不允许的文件类型: LICENSE` 当时落在与网络失败同一个 `status: failed` 上，我按网络问题重试了一次，白等一轮；把两类混在一起，等于让「改了才能过」和「再等一下就好」共用同一个处置动作。
 
 ### 0.2 doctor（加载即自检，硬门）
