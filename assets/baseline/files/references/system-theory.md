@@ -744,7 +744,7 @@ xychart-beta
 | 量 | 通路 | 口径 | 不成立时 |
 |---|---|---|---|
 | e 逃逸率 | `记录问题.py` 写 `found_at` + `度量.py --derive-e` | 上线后发现 ÷ 已标注总数 | 无 `found_at` → `e=None`；**不许拿 `stage` 顶替** |
-| cΔ 变更覆盖率 | `coverage json` 报告 + `度量.py --derive-c`（真实 `git diff -U0`） | 覆盖的变更**语句** ÷ 变更语句 | 无报告 → `c=None`；未度量文件计入 `unmeasuredLines`，不当未覆盖 |
+| cΔ 变更覆盖率 | `coverage json`（Python）或 cobertura XML（MoonBit/Java/JS） + `度量.py --derive-c` | 覆盖的变更**语句** ÷ 变更语句 | 无报告 → `c=None`；未度量文件计入 `unmeasuredLines`，不当未覆盖 |
 | f Flaky 率 | CI 重跑记录 | 重跑结果不一致 ÷ 总执行 | 无重跑 → `f=None` |
 
 **骨架项（skeleton）**：`p`、`cΔ`、`e` 任一缺失（且无 `carriedFrom` 历史值）时 `H=null`，**不许按剩余项重新归一化**。

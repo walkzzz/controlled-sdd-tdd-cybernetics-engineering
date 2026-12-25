@@ -41,7 +41,10 @@ python scripts/sync_publish.py --mode audit
 python scripts/度量.py <项目根> --input 观测.json --write   # 算 H 并留档，缺数据报 insufficient-data
 python scripts/度量.py <项目根> --input 观测.json --write --intervention "cΔ 80→75，依据控制律②"  # 记干预才有 M5
 python scripts/度量.py <项目根> --input 观测.json --derive-e   # e 从台账的 found_at 推（无标注则报不可测）
-python scripts/度量.py <项目根> --input 观测.json --derive-c   # cΔ 从 git diff -U0 ∩ coverage.json 推
+python scripts/度量.py <项目根> --input 观测.json --derive-c   # cΔ 从 git diff -U0 ∩ coverage.json/cobertura.xml 推
+#   Python：coverage json -o .csiv/coverage.json
+#   MoonBit：moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml
+python scripts/度量.py <项目根> --input 观测.json --derive-c --diff-base main..HEAD  # 区间口径
 python scripts/成熟度.py <项目根>                            # 定级 M1-M5 并判门禁适配（定律 4）
 python scripts/结构体检.py 层级.json                         # 判金字塔形状 / 内环速度 / 断言密度（定律 2）
 python scripts/巡检.py <项目根> --risk b2b                   # 外环：汇总四层证据 + 附录 B.2 五问 -> .csiv/周报.md

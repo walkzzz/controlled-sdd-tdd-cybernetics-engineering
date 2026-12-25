@@ -2053,6 +2053,34 @@ def test_change_coverage():
         {'c': got3.get('c'), 'note': got3.get('note')},
         expected='c 不可测 / 提示无可判定变更语句', actual=str(got3.get('c')))
 
+    # DER-006/007：cobertura 是跨语言格式（moon / Java / JS 都出它），Windows 上写反斜杠路径。
+    # 路径不归一就会「一条都对不上」，于是 cΔ 看起来像没测——这类假阴性最难查。
+    cobertura = ('<?xml version="1.0" ?>\n<coverage lines-valid="4" lines-covered="2">\n'
+                 '  <packages><package name="."><classes>'
+                 '<class name="a.mbt" filename="src\\a.mbt"><lines>'
+                 '<line number="1" hits="1"/><line number="2" hits="0"/>'
+                 '<line number="3" hits="3"/><line number="9" hits="0"/>'
+                 '</lines></class></classes></package></packages></coverage>\n')
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        (p / '.csiv' / 'coverage.xml').write_text(cobertura, encoding='utf-8', newline='\n')
+        (p / 'changes.diff').write_text(
+            "diff --git a/src/a.mbt b/src/a.mbt\n--- a/src/a.mbt\n+++ b/src/a.mbt\n"
+            "@@ -0,0 +1,3 @@\n+x\n+y\n+z\n", encoding='utf-8', newline='\n')
+        got4 = me.derive_change_coverage(p, None, str(p / 'changes.diff'), None)
+    rec('DER-006', '度量', 'cobertura XML（Windows 反斜杠路径）也能对上 diff，cΔ=2/3',
+        got4.get('c') == 0.6667 and got4.get('measurableLines') == 3
+        and got4.get('coveredLines') == 2 and str(got4.get('coverageSource')).endswith('coverage.xml'),
+        {k: got4.get(k) for k in ('c', 'measurableLines', 'coveredLines', 'files')},
+        expected='c=0.6667（3 行可判定、2 行覆盖）', actual=str(got4.get('c')))
+
+    unq = me._unquote_c('"b/\\346\\226\\207.mbt"')
+    rec('DER-007', '度量', 'git quotepath 的八进制路径能被还原成 UTF-8（中文文件名不丢）',
+        unq == 'b/文.mbt',
+        {'raw': '"b/\\346\\226\\207.mbt"', 'decoded': unq},
+        expected='b/文.mbt', actual=unq)
+
 
 def main():
     _utf8_stdio()

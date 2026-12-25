@@ -221,7 +221,9 @@ def derive_escape_rate(project: Path) -> Dict[str, Any]:
 
 
 COVERAGE_CANDIDATES = (".csiv/coverage.json", "coverage.json",
-                       "coverage/coverage.json", "htmlcov/coverage.json")
+                       "coverage/coverage.json", "htmlcov/coverage.json",
+                       ".csiv/coverage.xml", "coverage.xml", "cobertura.xml",
+                       "target/site/cobertura.xml")
 
 
 def _find_coverage(project: Path) -> Optional[Path]:
@@ -230,6 +232,38 @@ def _find_coverage(project: Path) -> Optional[Path]:
         if p.exists():
             return p
     return None
+
+
+def _unquote_c(name: str) -> str:
+    """解开 git 的 C 风格引号路径（`"b/\\346\\226\\207.md"`）。
+
+    git 默认对非 ASCII 路径做 quotepath 转义，不还原的话中文文件名会被当成「另一个文件」，
+    在 files 明细里变成一串八进制——报告能读，但没人愿意读。
+    """
+    if not (len(name) >= 2 and name.startswith('"') and name.endswith('"')):
+        return name
+    body = name[1:-1]
+    out = bytearray()
+    i = 0
+    simple = {'n': 10, 't': 9, 'r': 13, '"': 34, '\\': 92, 'a': 7, 'b': 8, 'f': 12, 'v': 11}
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in simple:
+                out.append(simple[nxt])
+                i += 2
+                continue
+            if nxt.isdigit() and i + 3 < len(body):
+                try:
+                    out.append(int(body[i + 1:i + 4], 8) & 0xFF)
+                    i += 4
+                    continue
+                except ValueError:
+                    pass
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="replace")
 
 
 def _parse_changed_lines(diff_text: str) -> Dict[str, set]:
@@ -248,6 +282,9 @@ def _parse_changed_lines(diff_text: str) -> Dict[str, set]:
                 cur = None
                 continue
             cur = name[2:] if name.startswith("b/") else name
+            cur = _unquote_c(cur)
+            if cur.startswith("b/"):
+                cur = cur[2:]
             out.setdefault(cur, set())
             continue
         if line.startswith("@@"):
@@ -268,23 +305,70 @@ def _parse_changed_lines(diff_text: str) -> Dict[str, set]:
     return out
 
 
+def _norm_rel(name: Any, project: Path) -> str:
+    """把报告里的文件名归一成相对项目的 posix 路径。
+
+    必须做这一步：Windows 上 cobertura 写的是 `acl\\extern.mbt`，git diff 写的是 `acl/extern.mbt`。
+    不归一就一条都对不上，cΔ 会变成「变更文件全都未度量」——看着像「没测」，其实是路径没对齐。
+    """
+    s = str(name).replace("\\", "/").strip()
+    while s.startswith("./"):
+        s = s[2:]
+    p = Path(s)
+    if p.is_absolute():
+        try:
+            return p.resolve().relative_to(project).as_posix()
+        except ValueError:
+            return p.as_posix()
+    return s
+
+
 def _parse_coverage(path: Path, project: Path) -> Dict[str, Dict[str, set]]:
-    """读 coverage.py 的 JSON 报告（`coverage json`）：每文件 executed_lines / missing_lines。"""
-    data = json.loads(path.read_text(encoding="utf-8"))
+    """读覆盖率报告：支持 coverage.py JSON（`coverage json`）与 cobertura XML。
+
+    cobertura 跨语言通用（`moon coverage report -f cobertura`、Java/JS/Rust 工具链都出这个格式），
+    所以不必为每种语言各写一个适配器。
+    """
+    text = path.read_text(encoding="utf-8")
+    out: Dict[str, Dict[str, set]] = {}
+    if path.suffix.lower() in (".xml", ".cobertura"):
+        import xml.etree.ElementTree as ET
+        root = ET.fromstring(text)
+        for cls in root.iter("class"):
+            name = cls.get("filename") or cls.get("name")
+            if not name:
+                continue
+            rel = _norm_rel(name, project)
+            execs: set = set()
+            stmts: set = set()
+            for ln in cls.iter("line"):
+                num = ln.get("number")
+                if num is None:
+                    continue
+                try:
+                    n = int(num)
+                except ValueError:
+                    continue
+                stmts.add(n)
+                try:
+                    if int(float(ln.get("hits") or 0)) > 0:
+                        execs.add(n)
+                except ValueError:
+                    pass
+            if stmts:
+                bucket = out.setdefault(rel, {"exec": set(), "stmt": set()})
+                bucket["exec"] |= execs
+                bucket["stmt"] |= stmts
+        return out
+
+    data = json.loads(text)
     files = data.get("files") if isinstance(data, dict) else None
     if not isinstance(files, dict):
-        raise ValueError("不是 coverage.py JSON 报告（缺 files 字段）")
-    out: Dict[str, Dict[str, set]] = {}
+        raise ValueError("不是 coverage.py JSON 报告（缺 files 字段），也不是 cobertura XML")
     for raw_name, info in files.items():
         if not isinstance(info, dict):
             continue
-        fp = Path(str(raw_name))
-        try:
-            rel = fp.resolve().relative_to(project).as_posix() if fp.is_absolute() \
-                else fp.as_posix().lstrip("./")
-        except ValueError:
-            rel = fp.as_posix()
-        out[rel] = {
+        out[_norm_rel(raw_name, project)] = {
             "exec": {int(x) for x in (info.get("executed_lines") or [])},
             "stmt": {int(x) for x in (info.get("executed_lines") or [])}
                     | {int(x) for x in (info.get("missing_lines") or [])},
@@ -321,7 +405,8 @@ def derive_change_coverage(project: Path, coverage_path: Optional[str] = None,
     else:
         import subprocess
         base = diff_base or "HEAD"   # 支持 "HEAD"（工作区未提交）与 "A..B"（区间）
-        cmd = ["git", "-C", str(project), "diff", "--unified=0", "--no-color", base]
+        cmd = ["git", "-c", "core.quotepath=false", "-C", str(project),
+               "diff", "--unified=0", "--no-color", base]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=60)
         except (OSError, ValueError) as exc:
