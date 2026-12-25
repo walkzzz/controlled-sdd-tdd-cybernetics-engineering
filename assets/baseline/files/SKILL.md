@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.23
+  version: 1.4.24
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.23
+version: 1.4.24
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -205,3 +205,24 @@ $b  = "C:\Program Files\Git\bin\bash.exe"
   `pkg_excluded()` 判为不进包，否则发布包会带上整个 git 对象库（实测 66 → 137 文件、
   457,213 → 611,205 B），且每次 commit 都会改写 `contentFingerprint`，
   让 `no-content-change` 判据失效。`PKG-001` / `PKG-002` 钉住此约束。
+- **跨平台 CI（必看，已全绿）**：`.github/workflows/ci.yml` 在 `ubuntu-latest` 与 `windows-latest`
+  上各跑一次 `换行归一 --check` → `heal.sh verify` → 全套回归 → `--mode audit`。
+  本机「能跑」不代表别处能跑，三处平台差异都是 CI 抓出来的，全部已修并有用例钉住：
+  1. **仓库元数据被当技能内容**：`.github/workflows/ci.yml` 曾进 MANIFEST，snapshot 又把它
+     复制进 `assets/baseline/files/`；排除规则只判路径首段，基线副本那份首段是 `assets`，
+     于是指纹算 69 文件、zip 打 68 条目 → `PKG-003` 改为按路径段任意深度排除。
+  2. **没有 PyYAML 就崩**：ubuntu runner 无 PyYAML，退化解析器把 `metadata:` 解析成空串、
+     把下一行 `version:` 提成顶层键，`f['metadata'].get()` 抛 AttributeError。
+     `front()` 现走 `parse_frontmatter_body`（有 yaml 用 yaml，否则 `_mini_yaml` 支持一层嵌套），
+     `FMT-005` 单测退化解析器、`FMT-006` 用 `meta_path` 屏蔽 yaml 跑端到端。
+  3. **控制台不是 UTF-8**：Windows runner 输出重定向按 cp1252 编码，中文 `print` 抛
+     `UnicodeEncodeError: 'charmap'`，脚本入口统一 `reconfigure(utf-8, errors=replace)`，
+     工作流另设 `PYTHONIOENCODING` / `PYTHONUTF8`。
+- **换行是口径问题，不是风格问题**：基线哈希按**磁盘字节**计算，本机 CRLF + CI 检出 LF
+  会让同一内容算出两套哈希，表现为「代码没动却全量 drift」。因此：
+  `.gitattributes` 必须 `* text=auto eol=lf`（只给 `.sh/.py` 指定不够，`.yml/.txt` 漏掉照样 CRLF）；
+  写文件到技能树必须 `newline="\n"`（`自愈.py` 写 MANIFEST 已改）；
+  提交前跑 `python scripts/换行归一.py --check`（`LIN-001` 既验当前树干净、又验检查器对 CRLF 报 3）。
+- **提交前守门**：`git config core.hooksPath .githooks`，钩子在提交前跑 `heal.sh verify`，
+  基线不一致就拒绝提交并打印修法。血泪来源：改了脚本没重跑 `snapshot` 就 push，
+  本地 `git status` 干净、CI 上却立刻报 drift 3 条。

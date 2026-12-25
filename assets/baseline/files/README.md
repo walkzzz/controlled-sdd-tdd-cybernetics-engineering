@@ -15,15 +15,32 @@
 
 ```bash
 bash scripts/doctor.sh <项目根>
+python scripts/换行归一.py --check     # 文本必须 LF，否则基线哈希在两个平台对不上
 bash scripts/heal.sh verify
 python scripts/运行全套测试.py
 python scripts/sync_publish.py --mode audit
 ```
 
+## 持续集成
+
+`.github/workflows/ci.yml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一次完整流程
+（换行检查 → 基线自洽 → 全套回归 → 发布链离线审计），证据作为 artifact 上传。
+
+接 CI 的价值不在「多一个绿标」，而在它把本机看不见的平台差异变成了红灯，且都已修好并有用例钉住：
+
+| 缺陷 | 表现 | 现在的约束 |
+|---|---|---|
+| 基线落后于提交 | CI `verify` 报 drift 3 条，本地 `git status` 却干净 | `.githooks/pre-commit` 提交前拦 |
+| 仓库元数据进了基线 | 基线副本里的 `.github` 让指纹 69 文件、zip 68 条目 | `PKG-003`，按路径段任意深度排除 |
+| ubuntu 无 PyYAML | `metadata` 解析成字符串，FMT-003 抛 AttributeError | `FMT-005/006` + `_mini_yaml` |
+| windows 控制台非 UTF-8 | 中文 print 抛 `'charmap'`，检测还没开始就崩 | 入口 reconfigure + 工作流 `PYTHONUTF8` |
+| 换行 CRLF/LF 混用 | 同一内容两套哈希，表现为「没改却全量漂移」 | `LIN-001` + `.gitattributes` 固定 `eol=lf` |
+
 ## 说明
 
 - `scripts/测试与证据/结果.json` 是每次回归重写的产物，已在 `.gitignore` 中排除。
-- 发布包同样排除 `.git/`、测试证据与仓库元数据，保证「包内内容」= 「技能内容」。
+- 发布包同样排除 `.git/`、测试证据与仓库元数据（`.github/`、`.githooks/`），保证「包内内容」=「技能内容」。
+- 提交前钩子：`git config core.hooksPath .githooks`（本机已配置；每台机器克隆后各执行一次）。
 
 ## 安装
 
