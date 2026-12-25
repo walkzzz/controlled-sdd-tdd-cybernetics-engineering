@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.24.0
+  version: 1.25.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.24.0
+version: 1.25.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -234,6 +234,8 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 周报里还有一张**七定律体检表**（v1.22 起）：把 §5 七条定律各映射到一个当场能算的量——定律 1 用 tfb 折算 \(C \approx C_0 e^{0.12\Delta t}\)，定律 2 看 e2e 占比，定律 3 看 cΔ 与断言密度，定律 4 看 `gate_fit`，定律 5 看 f，定律 6 看 e，定律 7 看沉淀率。每条只允许四种结论：**成立 / 边界 / 不成立 / 不可测**。之所以要这张表而不是照抄七条口号：定律是「总是对」的命题，顺手给每条盖章「成立」等于把没测的东西记成健康。表末固定写一句「不可测不是成立」，缺数据的分支还会逐条说明缺什么。`--print` 时 CLI 摘要给出 `lawsBroken` / `lawsUnmeasured` 两个数组。
 
 **M5 的通路**：自适应证据来自 `.csiv/metrics.json` 里带 `interventions` 的记录，所以改阈值/规则时必须写进去——`python3 scripts/度量.py <项目根> --input 观测.json --write --intervention "cΔ 阈值 75→80，依据控制律②"`。不记干预，`成熟度.py` 看到的 `adaptiveEvidence` 永远是 false，M5 在结构上不可达。
+
+**变异测试（定律 3 的充分性）**：`python3 scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q" [--max 20] [--write]` 得到 MS = killed ÷ (killed + survived)。三条纪律：**绝不在项目里动手**（整棵树复制到临时目录，在副本上改、在副本上跑，崩了也不留变异代码）、**基线必须绿**（原始代码上用例就没过时拒答退 2——否则每个变异都「被杀」，MS 假性 100%）、**语法不成立的变异记 invalid 不进分母**。有 `.csiv/变异.json` 时，巡检的定律 3 体检会直接用它判充分性：cΔ 0.90 + 断言密度 3.0 也可能因为 MS 0.30 被判「不成立」——覆盖率达标而注错仍绿，说明断言没盯住。
 
 **flaky 隔离区（定律 5）**：`python3 scripts/隔离.py <项目根> --from .csiv/采集-flaky.json` 把采集出的 flaky 列成候选（**默认只读**，加 `--apply` 才写 `.csiv/quarantine.json`）；单条用 `--add "T::B" --days 14 --reason "偶发超时"`。三条硬规矩：**没有到期日不许进**（无期限隔离等于删除用例）、**空理由不许进**（无法复查）、**超期即红灯**（`--check` 退 3 并点名；给 `--total 用例总数` 时隔离率 >5% 一并告警——隔离面积过大等于把门禁关掉）。巡检会把超期写进「已识别的偏差」，五问④从「猜 f」变成答隔离事实。
 

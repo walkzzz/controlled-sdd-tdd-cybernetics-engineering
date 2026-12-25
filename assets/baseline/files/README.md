@@ -51,6 +51,8 @@ python scripts/成熟度.py <项目根>                            # 定级 M1-M
 python scripts/结构体检.py 层级.json                         # 判金字塔形状 / 内环速度 / 断言密度（定律 2）
 python scripts/巡检.py <项目根> --risk b2b                   # 外环：四层证据 + S(t) 逐项趋势 + 七定律体检 + 五问 -> .csiv/周报.md（自动读 .csiv/layers.json）
 python scripts/采集.py <项目根> --junit ".csiv/runs/run*.xml"  # 定律 5：多份 junit → 用例级 f（真值）；--cmd "命令" --repeat 3 只给下界 fCmd，f 留空
+python scripts/隔离.py <项目根> --from .csiv/采集-flaky.json  # 定律 5：隔离候选（默认只读）；--apply 写盘、--check 超期退 3、--total 算隔离率
+python scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q"  # 定律 3 充分性：MS = killed/(killed+survived)，基线红拒答
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
 python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 落 L1/L2/L3 + .csiv/layers.json 骨架（空槽位为 null）
 python scripts/补字段.py <项目根>                             # 历史台账缺 found_at/closed_at？列出缺口；--template 出待填表，--apply 回填

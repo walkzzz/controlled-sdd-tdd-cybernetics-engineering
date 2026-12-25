@@ -119,29 +119,9 @@ def classify(runs: List[Dict[str, str]]) -> Dict[str, Any]:
             "f": (round(len(flaky) / counted, 4) if counted else None)}
 
 
-def quote_exe(cmd: str) -> str:
-    """把命令里带空格的第一个可执行路径补上引号。
-
-    实测（2026-12-25）：`--cmd "C:\\...\\Doubao User Data\\...\\python.exe x.py"` 经
-    `shell=True` 交给 cmd.exe 时，空格把路径切断了，三次运行全部 exit 1、每次 0.03 秒。
-    于是 fCmd 算出 0.0——**一个从未跑起来的命令，被读成「没有噪声」**。这比报错危险得多：
-    它是绿的。所以这里按「最长可执行前缀」把路径重新加引号，并把最终命令写进输出备查。
-    """
-    cmd = cmd.strip()
-    if not cmd or cmd[0] in "\"'":
-        return cmd
-    toks = cmd.split()
-    for i in range(len(toks), 0, -1):
-        cand = " ".join(toks[:i])
-        if Path(cand).exists() or Path(cand + ".exe").exists() or Path(cand + ".cmd").exists():
-            rest = " ".join(toks[i:])
-            return ('"%s" %s' % (cand, rest)).strip()
-    return cmd
-
-
 def run_cmd(cmd: str, repeat: int, cwd: Path) -> Dict[str, Any]:
     """跑同一命令 N 次，只看退出码。这条路只能给下界，绝不能当用例级 f。"""
-    fixed = quote_exe(cmd)
+    fixed = _load("命令行.py").quote_exe(cmd)
     codes: List[int] = []
     durs: List[float] = []
     for _ in range(max(1, repeat)):

@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""最小可用的变异测试运行器：用「注入语义变化」检验断言是否真的在断言。
+
+为什么需要它：定律 3 说覆盖率是**必要不充分**条件。cΔ 达标只说明代码被「跑到过」，
+不说明用例会因错误而失败——中间差的就是断言有效性，而检验断言有效性的唯一便宜办法
+是变异：把 `a + b` 改成 `a - b`，如果用例还绿，说明没有用例真的盯着这个加法。
+
+三条安全纪律：
+  1. **绝不在项目目录里变异**。整棵树先复制到临时目录，在副本上改、在副本上跑命令；
+     崩了、被 Ctrl-C 了，原项目一个字节都不动。
+  2. **语法不成立的变异不算数**。改了之后 `py_compile` 失败的直接记 `invalid`，
+     不进分母——否则「一改就语法错、命令当然失败」会把 MS（变异得分）刷到 100%。
+  3. **超时算 killed 但要留痕**。超时通常意味着变异导致死循环，这是测试抓住了它；
+     记 `killed(timeout)` 便于回看，不静默。
+
+口径：MS = killed ÷ (killed + survived)，invalid 与超时分开计。阈值 60%（理论 §6.4）。
+
+用法：
+  python scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q" [--max 20] [--write]
+退出码：0 = MS ≥ 阈值；3 = MS < 阈值或有效变异为 0（不可测也要亮出来，不当通过）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import py_compile
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+MS_THRESHOLD = 0.60
+SKIP_DIRS = {".git", ".csiv", "node_modules", "__pycache__", "_build", "target", "dist", "build"}
+
+# 只做「语义明确可变」的替换：比较符、布尔连接、算术、真假常量。
+OPERATORS: List[Tuple[str, str]] = [
+    ("==", "!="), ("!=", "=="), ("<=", "<"), (">=", ">"),
+    (" and ", " or "), (" or ", " and "),
+    ("True", "False"), ("False", "True"),
+    (" + ", " - "), (" - ", " + "), (" * ", " / "),
+]
+_TOKEN_RE = re.compile(r"(==|!=|<=|>=|\s+and\s+|\s+or\s+|\bTrue\b|\bFalse\b|\s[+\-*/]\s)")
+
+
+def _utf8_stdio() -> None:
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def utcnow() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def iter_candidates(root: Path, pattern: str) -> List[Tuple[Path, int, str, str]]:
+    """列出可变异位置：(文件, 行号, 原文, 变异后)。只取每行第一个可替换 token。"""
+    out: List[Tuple[Path, int, str, str]] = []
+    for f in sorted(root.glob(pattern)):
+        if not f.is_file() or any(p in SKIP_DIRS for p in f.parts):
+            continue
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for i, line in enumerate(lines, start=1):
+            if line.lstrip().startswith("#") or not _TOKEN_RE.search(line):
+                continue
+            for old, new in OPERATORS:
+                if old in line:
+                    out.append((f, i, old, new))
+                    break
+    return out
+
+
+def apply_mutation(path: Path, lineno: int, old: str, new: str) -> Optional[str]:
+    """把第 lineno 行的 old 换成 new，返回原行；该行已不含 old 时返回 None。"""
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    idx = lineno - 1
+    if idx < 0 or idx >= len(lines) or old not in lines[idx]:
+        return None
+    original = lines[idx]
+    lines[idx] = original.replace(old, new, 1)
+    path.write_text("".join(lines), encoding="utf-8", newline="")
+    return original
+
+
+def restore(path: Path, lineno: int, original: str) -> None:
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    idx = lineno - 1
+    if 0 <= idx < len(lines):
+        lines[idx] = original
+        path.write_text("".join(lines), encoding="utf-8", newline="")
+
+
+def _load_module(name: str):
+    import importlib.util as _ilu
+    p = Path(__file__).with_name(name)
+    spec = _ilu.spec_from_file_location("csiv_" + name.replace(".", "_"), p)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+
+def clear_pycache(root: Path) -> int:
+    """删掉副本里的字节码缓存，返回删了几个目录。
+
+    实测（2026-12-25）：把 `return a + b` 改成 `return a - b` 是**同字节数、同一秒内**的改写，
+    CPython 的 pyc 校验用 (mtime, size) —— 两者都没变，于是它继续用旧字节码，变异被静默忽略：
+    三个变异全部「活下来」，MS 算成 0.0。报告的结论是「断言很弱」，实际情况是「变异没生效」。
+    所以每次变异前后都清缓存，并用 PYTHONDONTWRITEBYTECODE=1 跑命令。
+    """
+    n = 0
+    for c in root.rglob("__pycache__"):
+        if c.is_dir():
+            shutil.rmtree(c, ignore_errors=True)
+            n += 1
+    for f in root.rglob("*.pyc"):
+        try:
+            f.unlink()
+        except OSError:
+            pass
+    return n
+
+
+def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
+                seed: Optional[int] = None) -> Dict[str, Any]:
+    cands = iter_candidates(project, pattern)
+    if not cands:
+        return {"status": "insufficient-data",
+                "reason": "没有找到可变异位置（pattern=%s）：没变异对象时 MS 不可测，不是 100%%" % pattern,
+                "candidates": 0}
+    if seed is not None:
+        random.Random(seed).shuffle(cands)
+    picked = cands[:max(1, limit)]
+    results = []
+    killed = survived = invalid = 0
+    cmd = _load_module("命令行.py").quote_exe(cmd)
+    with tempfile.TemporaryDirectory() as d:
+        work = Path(d) / "mutant"
+        shutil.copytree(project, work, ignore=shutil.ignore_patterns(*SKIP_DIRS), dirs_exist_ok=False)
+        # 前提检查：用例在**原始代码**上必须是绿的。基线若红，后面每个变异都会「失败」，
+        # MS 会算出 100%——那是「命令根本没跑通」而不是「断言很硬」，必须当场拒答。
+        env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+        try:
+            base = subprocess.run(cmd, shell=True, cwd=str(work), capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace", timeout=max(1, timeout) * 3,
+                                  env=env)
+        except subprocess.TimeoutExpired:
+            return {"status": "baseline-red", "reason": "基线命令超时：%s" % cmd, "cmd": cmd}
+        if base.returncode != 0:
+            return {"status": "baseline-red", "cmd": cmd, "baselineExit": int(base.returncode),
+                    "reason": ("用例在原始代码上就没通过（exit=%d）：此时任何变异都会被算成 "
+                               "killed，MS 会假性满分。先让基线变绿，或检查 --cmd 能不能跑起来"
+                               % int(base.returncode)),
+                    "baselineTail": (base.stdout + base.stderr)[-400:]}
+        for f, lineno, old, new in picked:
+            target = work / f.relative_to(project)
+            # 先确认副本里这一行还在（副本与原件同源，理论上一致；不一致就跳过不猜）
+            original = apply_mutation(target, lineno, old, new) if target.exists() else None
+            if original is None:
+                results.append({"file": str(f), "line": lineno, "mutation": "%s→%s" % (old, new),
+                                "verdict": "skipped", "note": "该行在副本中不含目标 token"})
+                continue
+            bad = False
+            try:
+                if target.suffix == ".py":
+                    try:
+                        py_compile.compile(str(target), doraise=True, cfile=str(Path(d) / "m.pyc"))
+                    except py_compile.PyCompileError:
+                        bad = True
+                if bad:
+                    invalid += 1
+                    results.append({"file": str(f), "line": lineno, "mutation": "%s→%s" % (old, new),
+                                    "verdict": "invalid", "note": "变异后语法不成立，不计入分母"})
+                else:
+                    clear_pycache(work)
+                    try:
+                        r = subprocess.run(cmd, shell=True, cwd=str(work), capture_output=True,
+                                           text=True, encoding="utf-8", errors="replace",
+                                           timeout=max(1, timeout), env=env)
+                        if r.returncode != 0:
+                            killed += 1
+                            results.append({"file": str(f), "line": lineno,
+                                            "mutation": "%s→%s" % (old, new), "verdict": "killed"})
+                        else:
+                            survived += 1
+                            results.append({"file": str(f), "line": lineno,
+                                            "mutation": "%s→%s" % (old, new), "verdict": "survived"})
+                    except subprocess.TimeoutExpired:
+                        killed += 1
+                        results.append({"file": str(f), "line": lineno, "mutation": "%s→%s" % (old, new),
+                                        "verdict": "killed", "note": "timeout：多半被变异改成死循环"})
+            finally:
+                restore(target, lineno, original)
+                clear_pycache(work)
+    valid = killed + survived
+    ms = round(killed / valid, 4) if valid else None
+    out: Dict[str, Any] = {"at": utcnow(), "project": str(project), "pattern": pattern, "cmd": cmd,
+                           "candidates": len(cands), "sampled": len(picked),
+                           "killed": killed, "survived": survived, "invalid": invalid,
+                           "valid": valid, "MS": ms, "threshold": MS_THRESHOLD,
+                           "survivors": [r for r in results if r["verdict"] == "survived"][:10],
+                           "results": results}
+    if ms is None:
+        out["status"] = "insufficient-data"
+        out["note"] = "有效变异为 0：MS 不可测（不进分母的东西不能变成「满分」）"
+    elif ms >= MS_THRESHOLD:
+        out["status"] = "ok"
+    else:
+        out["status"] = "weak"
+        out["note"] = ("MS=%.2f < %.2f：断言没盯住代码。先给 survivors 补断言，"
+                       "别急着加覆盖率——覆盖率在这里帮不上忙" % (ms, MS_THRESHOLD))
+    return out
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _utf8_stdio()
+    ap = argparse.ArgumentParser(description="变异测试：注入语义变化看用例是否失败（定律 3 的充分性）")
+    ap.add_argument("project")
+    ap.add_argument("--files", default="**/*.py", help="要变异的文件通配（相对项目根）")
+    ap.add_argument("--cmd", required=True, help="跑用例的命令（在副本目录里执行）")
+    ap.add_argument("--max", type=int, default=20, help="最多跑多少个变异（默认 20，够看趋势）")
+    ap.add_argument("--timeout", type=int, default=120, help="单个变异的超时秒数")
+    ap.add_argument("--seed", type=int, help="抽样种子（可复现）")
+    ap.add_argument("--write", action="store_true", help="写 .csiv/变异.json")
+    args = ap.parse_args(argv)
+
+    project = Path(args.project).resolve()
+    if not project.is_dir():
+        print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
+        return 2
+    out = run_mutants(project, args.files, args.cmd, args.max, args.timeout, args.seed)
+    if args.write:
+        p = project / ".csiv" / "变异.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+        out["written"] = str(p)
+    print(json.dumps(out, ensure_ascii=False))
+    if out.get("status") == "ok":
+        return 0
+    # 基线红是「前提不成立」，不是「断言弱」：前者退 2（不猜），后者退 3（有结论但不好）。
+    return 2 if out.get("status") == "baseline-red" else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

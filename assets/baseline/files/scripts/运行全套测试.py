@@ -2580,6 +2580,28 @@ def test_patrol_laws():
         {'laws': laws2, 'hasSection': '七定律体检' in rep},
         expected='1=边界 2/3/6=成立 5/7=不成立', actual=str(laws2))
 
+    # 有变异得分时，定律 3 必须改用它判充分性：cΔ 0.90 + 断言密度 3.0 都好看，
+    # 但 MS=0.30 说明「注入错误后用例仍绿」——这时判「成立」就是把覆盖率当成了保证。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'docs').mkdir(parents=True)
+        (p / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-25T00:00:00Z", "H": 0.26, "p": 0.98, "c": 0.90, "e": 0.01,
+             "tfb": 600, "f": 0.01}]})
+        _wj(p / '.csiv' / 'layers.json', {
+            "unit": {"count": 200, "minutes": 4, "asserts": 600},
+            "api": {"count": 20, "minutes": 5, "asserts": 60},
+            "e2e": {"count": 2, "minutes": 10, "asserts": 6}})
+        _wj(p / '.csiv' / '变异.json', {"MS": 0.30, "killed": 3, "survived": 7, "valid": 10,
+                                        "status": "weak"})
+        r3 = pt.inspect(p, 'b2b')
+        law3 = [w for w in r3['laws'] if w['no'] == '3'][0]
+    rec('PAT-012', '巡检', '有 MS 时定律 3 用 MS 判充分性：0.90 覆盖 + MS 0.30 判不成立',
+        law3['verdict'] == 'violated' and 'MS=0.30' in law3['value'] and r3.get('mutation'),
+        {'law3': law3, 'mutationMS': (r3.get('mutation') or {}).get('MS')},
+        expected='定律 3 不成立，理由点名 MS', actual=law3['verdict'])
+
 
 def test_close_bridge():
     """CLO-005..006：三档只读分诊 + 关闭后 τ 必须真的算得出来。
@@ -2788,6 +2810,83 @@ def test_quarantine():
         expected='exit 3 / 偏差含隔离区超期并点名', actual=str(r['exit_code']))
 
 
+def test_mutation():
+    """MUT-001..003：变异得分是定律 3 充分性的直接证据，且绝不在项目里动手。
+
+    「覆盖率达标」与「用例会因错而红」是两件事，中间隔着的就是断言有效性。变异是检验它的
+    唯一便宜办法。这里钉三件事：边界变异要能被「未被断言覆盖」地活下来（survivor 要点名）、
+    没有可变异位置时判不可测（0 个变异不是满分）、以及**原项目一个字节都不能被改**——
+    变异必须在副本里做，崩了也不能留变异代码在磁盘上。
+    """
+    def _proj(root: Path) -> None:
+        (root / 'calc.py').write_text(
+            'def add(a, b):\n    return a + b\n\n\ndef limit(x):\n'
+            '    return x if x <= 10 else 10\n', encoding='utf-8', newline='\n')
+        (root / 'test_calc.py').write_text(
+            'import unittest\nfrom calc import add, limit\n\n\nclass T(unittest.TestCase):\n'
+            '    def test_add(self):\n        self.assertEqual(add(1, 2), 3)\n\n'
+            '    def test_limit(self):\n        self.assertEqual(limit(20), 10)\n\n\n'
+            'if __name__ == "__main__":\n    unittest.main()\n',
+            encoding='utf-8', newline='\n')
+
+    mut = SKILL / 'scripts' / '变异.py'
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _proj(p)
+        before = hashlib.sha256((p / 'calc.py').read_bytes()).hexdigest()
+        r = run(f'{PY} {q(mut)} {q(p)} --files "*calc*.py" '
+                f'--cmd {q(f"{sys.executable} -m unittest -q test_calc")} --max 4')
+        o = json.loads(r['stdout'])
+        after = hashlib.sha256((p / 'calc.py').read_bytes()).hexdigest()
+    rec('MUT-001', '变异', 'MS 算得出来、边界变异活下来被点名，且原项目字节不变',
+        r['exit_code'] == 0 and o.get('MS') == 0.6667 and o.get('killed') == 2
+        and o.get('survived') == 1 and before == after
+        and any(s['mutation'].startswith('<=') for s in o.get('survivors') or []),
+        {'MS': o.get('MS'), 'killed': o.get('killed'), 'survived': o.get('survived'),
+         'survivors': o.get('survivors'), 'sameBytes': before == after},
+        expected='MS=0.6667 / 2 killed 1 survived / 原文件不变', actual=str(o.get('MS')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'notes.md').write_text('# nothing to mutate\n', encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(mut)} {q(p)} --files "*.md" --cmd "echo ok"')
+        o = json.loads(r['stdout'])
+    rec('MUT-002', '变异', '没有可变异位置时判不可测退 3（0 个变异不是 100% 得分）',
+        r['exit_code'] == 3 and o.get('status') == 'insufficient-data' and 'MS' not in o,
+        {'status': o.get('status'), 'candidates': o.get('candidates')},
+        expected='exit 3 / insufficient-data / 无 MS 字段', actual=str(o.get('status')))
+
+    # 全覆盖但零断言的「僵尸测试」：变异全部活下来，MS=0 → 判 weak 并给出 survivors。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'calc.py').write_text('def add(a, b):\n    return a + b\n', encoding='utf-8', newline='\n')
+        (p / 'test_calc.py').write_text(
+            'import unittest\nfrom calc import add\n\n\nclass T(unittest.TestCase):\n'
+            '    def test_add(self):\n        add(1, 2)\n\n\n'
+            'if __name__ == "__main__":\n    unittest.main()\n', encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(mut)} {q(p)} --files "calc.py" '
+                f'--cmd {q(f"{sys.executable} -m unittest -q test_calc")}')
+        o = json.loads(r['stdout'])
+    rec('MUT-003', '变异', '只跑不断言的用例：MS=0 判 weak 退 3，survivors 点名变异',
+        r['exit_code'] == 3 and o.get('status') == 'weak' and o.get('MS') == 0.0
+        and len(o.get('survivors') or []) >= 1,
+        {'status': o.get('status'), 'MS': o.get('MS'), 'survivors': len(o.get('survivors') or [])},
+        expected='exit 3 / weak / MS=0 / survivors≥1', actual=str(o.get('MS')))
+
+    # 基线红时 MS 一定是 100%（每个变异都「让用例失败」，因为命令本来就跑不过）。
+    # 这是最像成功的一种失败：报告写着「断言很硬」，实际是命令没起来。必须退 2 拒答。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'calc.py').write_text('def add(a, b):\n    return a + b\n', encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(mut)} {q(p)} --files "calc.py" --cmd {q("no-such-cmd-xyz --x")} --max 1')
+        o = json.loads(r['stdout'])
+    rec('MUT-004', '变异', '基线红时拒答（退 2），不许把「命令没跑起来」算成 MS=100%',
+        r['exit_code'] == 2 and o.get('status') == 'baseline-red' and 'MS' not in o
+        and '假性满分' in (o.get('reason') or ''),
+        {'status': o.get('status'), 'baselineExit': o.get('baselineExit')},
+        expected='exit 2 / baseline-red / 无 MS 字段', actual=str(o.get('status')))
+
+
 def test_import_shadow():
     """IDE-002：函数内重复导入一个模块级已导入的名字，会在该函数里「遮蔽」它。
 
@@ -2866,6 +2965,7 @@ def main():
     test_license_terms()
     test_flaky_collect()
     test_quarantine()
+    test_mutation()
     test_import_shadow()
     test_line_endings()
     test_retro_close()

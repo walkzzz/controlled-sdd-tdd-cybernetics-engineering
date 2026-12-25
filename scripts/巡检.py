@@ -117,7 +117,7 @@ def find_layers_file(project: Path) -> Optional[Path]:
 
 def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
                mat: Dict[str, Any], loop: Dict[str, Any], cad: Dict[str, Any],
-               th: Dict[str, Any]) -> List[Dict[str, str]]:
+               th: Dict[str, Any], mutation: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
     """七定律逐条体检：每条定律映射到一个可算的量，只允许四种结论。
 
     理论的七定律是判读工具，不是口号。这里最需要防的错是「定律总是对的，所以判成立」——
@@ -158,27 +158,41 @@ def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
             "分层统计缺失或未填数（%s）：形状不判定"
             % (structure.get("reason") or structure.get("note") or "无数据"))
 
-    # 定律 3：覆盖率是下界约束（必要条件），充分性要靠断言密度/变异来补。
+    # 定律 3：覆盖率是下界约束（必要条件），充分性要看「用例会不会因错而红」。
+    # 有变异得分 MS 时优先用它判充分性：MS 是唯一直接检验断言有效性的量，
+    # 断言密度只是它的廉价代理（密度高但全是 assertTrue(True) 照样是僵尸用例）。
     c, ad = L.get("c"), structure.get("assertDensity")
+    ms = (mutation or {}).get("MS")
     c_ok = isinstance(c, (int, float)) and float(c) >= th["c"]
-    if not isinstance(c, (int, float)) and ad is None:
-        add(3, "覆盖必要不充分", "unmeasured", "cΔ=—，断言密度=—",
-            "既无变更覆盖率也无断言密度：必要与充分两侧都不可测")
+    if not isinstance(c, (int, float)) and ad is None and ms is None:
+        add(3, "覆盖必要不充分", "unmeasured", "cΔ=—，断言密度=—，MS=—",
+            "既无变更覆盖率、也无断言密度与变异得分：必要与充分两侧都不可测")
     elif not isinstance(c, (int, float)):
-        add(3, "覆盖必要不充分", "unmeasured", "cΔ=—，断言密度=%s" % ad,
+        add(3, "覆盖必要不充分", "unmeasured",
+            "cΔ=—，断言密度=%s，MS=%s" % (ad if ad is not None else "—",
+                                          "%.2f" % ms if isinstance(ms, (int, float)) else "—"),
             "缺 cΔ：低覆盖必然高风险这条能查，但下界是否满足不知道，不判成立")
     elif not c_ok:
         add(3, "覆盖必要不充分", "violated", "cΔ=%.2f < %.2f" % (float(c), th["c"]),
             "覆盖率跌破档位下界，按理论这已是「必然蕴含高风险」，先补覆盖再谈其他")
+    elif isinstance(ms, (int, float)):
+        if ms >= 0.60:
+            add(3, "覆盖必要不充分", "hold", "cΔ=%.2f，MS=%.2f" % (float(c), ms),
+                "下界满足且变异得分达标：用例确实会因错误而失败（这是充分性的直接证据）")
+        else:
+            add(3, "覆盖必要不充分", "violated", "cΔ=%.2f，MS=%.2f < 0.60" % (float(c), ms),
+                "覆盖率达标而变异得分不足：代码被跑到过，但注入语义错误后用例仍绿——"
+                "断言没盯住，覆盖数是虚的（先补 survivors 的断言，别再堆覆盖率）")
     elif ad is None:
         add(3, "覆盖必要不充分", "edge", "cΔ=%.2f，断言密度=—" % float(c),
-            "下界达标，但充分性（断言密度/变异得分）不可测：高覆盖不等于无缺陷，别据此放行")
+            "下界达标，但充分性（断言有效性）不可测：跑一次 `scripts/变异.py` 才能下结论，"
+            "否则别据此放行")
     elif float(ad) < 1.0:
         add(3, "覆盖必要不充分", "violated", "cΔ=%.2f，断言密度=%.2f" % (float(c), float(ad)),
             "覆盖率达标而断言密度 <1：用例跑过但没断言，是「僵尸用例」，覆盖数是虚的")
     else:
         add(3, "覆盖必要不充分", "hold", "cΔ=%.2f，断言密度=%.2f" % (float(c), float(ad)),
-            "下界满足且有断言支撑；仍建议以变异测试补充分性（理论 §11.2）")
+            "下界满足且有断言支撑；充分性建议用 `scripts/变异.py` 直接验证（断言密度只是代理量）")
 
     # 定律 4：门禁强度 vs 成熟度，按当前强度的适配判（按请求强度投影在接线/度量门里做）。
     fit = mat.get("gate_fit")
@@ -247,6 +261,15 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
         quar = _load("隔离.py").check(project)
     except Exception:
         quar = None
+
+    # 变异得分（定律 3 的充分性）：有就跑进体检，没有就写不可测——不猜。
+    mutation: Optional[Dict[str, Any]] = None
+    try:
+        mp = project / ".csiv" / "变异.json"
+        if mp.exists():
+            mutation = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        mutation = None
 
     structure: Dict[str, Any] = {"status": "unmeasured",
                                  "note": "没给 --layers 统计，形状无法判定（不猜）"}
@@ -363,7 +386,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
     val_entries = [h for h in entries
                    if any(h.get(k) is not None for k, _, _ in SERIES)]
     trend = build_trend(val_entries)
-    laws = laws_table(latest, structure, mat, loop, cad, th)
+    laws = laws_table(latest, structure, mat, loop, cad, th, mutation)
 
     if latest is None:
         verdict = "insufficient-data"
@@ -378,7 +401,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                          "gate_strength": mat["gate_strength"]},
             "gaps": mat.get("gaps") or [], "structure": structure, "loopValue": loop,
             "cadence": cad, "fiveQuestions": five, "findings": findings,
-            "laws": laws, "quarantine": quar,
+            "laws": laws, "quarantine": quar, "mutation": mutation,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
 
