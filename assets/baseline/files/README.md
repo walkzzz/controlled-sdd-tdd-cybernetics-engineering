@@ -48,6 +48,10 @@ python scripts/sync_publish.py --mode audit
 skillhub install controlled-sdd-tdd-cybernetics-engineering --namespace user_c9c99682
 ```
 
+## 许可证
+
+[MIT](LICENSE)。`LICENSE` 属于技能内容，会随发布包一并分发（`LIC-001` 双查仓库与 zip）。
+
 ## 两条轨道
 
 - 源码与历史：本仓库（`git push`）。

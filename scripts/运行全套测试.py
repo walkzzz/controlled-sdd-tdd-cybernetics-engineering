@@ -1166,6 +1166,33 @@ def test_remote_fallback():
         actual=f"parses={parses} fell_back={fell_back} honest_none={honest_none}")
 
 
+def test_license_terms():
+    """LIC-001：仓库有 MIT 许可证，且发布包里真的带上它。
+
+    只放一个 LICENSE 文件不够：分发走的是 zip，zip 是按排除规则「从磁盘捞文件」，
+    一旦有人把 LICENSE 加进排除表（或改名），远端包就没有许可条款，
+    而仓库看起来一切正常。所以两边都断言。
+    """
+    lic = SKILL / 'LICENSE'
+    text = lic.read_text(encoding='utf-8') if lic.exists() else ''
+    is_mit = (text.startswith('MIT License')
+              and 'Permission is hereby granted' in text
+              and 'WITHOUT WARRANTY OF ANY KIND' in text)
+    spec = importlib.util.spec_from_file_location("csiv_sp_lic", SKILL / 'scripts/sync_publish.py')
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+    with tempfile.TemporaryDirectory() as d:
+        zpath = Path(d) / 'lic.zip'
+        ok_pack, info = sp.stage_and_pack(SKILL, zpath)
+        names = zipfile.ZipFile(zpath).namelist() if ok_pack else []
+        in_pkg = any(nm.rstrip('/').split('/')[-1] == 'LICENSE' for nm in names)
+    rec('LIC-001', '发布', 'MIT 许可证存在且随发布包分发（仓库与 zip 双查）', is_mit and in_pkg,
+        {'has_file': lic.exists(), 'is_mit': is_mit, 'in_package': in_pkg,
+         'zip_entries': len(names)},
+        expected='LICENSE 为 MIT 全文，且 zip 内出现 LICENSE 条目',
+        actual=f"is_mit={is_mit} in_package={in_pkg}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1178,6 +1205,7 @@ def main():
     test_pack_hygiene()
     test_pack_hygiene_meta()
     test_remote_fallback()
+    test_license_terms()
     test_line_endings()
     test_retro_close()
     test_exit_contract()
