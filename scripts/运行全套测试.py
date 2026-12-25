@@ -1404,6 +1404,44 @@ def test_version_exists_triage():
         actual=f"{mine['status']}/{other['status']}/{older['status']}/{net['status']}")
 
 
+def _numbering_errors(text: str) -> tuple:
+    """有序列表编号连续性检查（返回 (检查项数, 异常描述列表)）。"""
+    bad, checked, expect = [], 0, 1
+    for i, ln in enumerate(text.splitlines(), 1):
+        m = re.match(r'^(\d+)\. (?!\d)', ln)
+        if m:
+            n = int(m.group(1))
+            checked += 1
+            if n == 1:
+                expect = 1
+            if n != expect:
+                bad.append(f'line {i} 期望 {expect} 实得 {n}')
+            expect = n + 1
+            continue
+        if ln.strip() == '' or ln.startswith('#'):
+            expect = 1
+    return checked, bad
+
+
+def test_doc_numbering():
+    """DOC-006：SKILL.md 有序列表必须 1..n 连续，不能出现两个 4、两个 5。
+
+    2026-12-25 发现 0.1 节编号是 `1,2,3,4,5,4,5,5,6`：规则一条不少，但编号重复，
+    引用「第 4 条」时指向哪条说不清，下游文档与 hint 里就开始出现「按第 5 条」这种模糊指向。
+    手工维护长规则列表必错，所以把「编号连续」变成可判定的用例；并配反向验证，
+    确保这条用例在真的错乱时会红（而不是恒绿）。
+    """
+    checked, bad = _numbering_errors((SKILL / 'SKILL.md').read_text(encoding='utf-8'))
+    _, bad_synth = _numbering_errors('1. a\n2. b\n4. c\n4. d\n5. e\n')
+    _, bad_gap = _numbering_errors('1. a\n2. b\n   1. 子项\n3. c\n5. d\n')
+    rec('DOC-006', '文档', 'SKILL.md 有序列表编号连续（无重复/跳号）',
+        not bad and len(bad_synth) >= 2 and len(bad_gap) >= 1,
+        {'checked': checked, 'bad': bad[:6],
+         'synthetic_dup_caught': bad_synth, 'gap_caught': bad_gap},
+        expected='真实文件 0 异常；重复编号与跳号都能被抓到',
+        actual=f'检查 {checked} 项，真实异常 {len(bad)}；反向验证 {len(bad_synth)}/{len(bad_gap)}')
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1419,6 +1457,7 @@ def main():
     test_publish_failure_classes()
     test_publish_false_failure()
     test_version_exists_triage()
+    test_doc_numbering()
     test_license_terms()
     test_line_endings()
     test_retro_close()

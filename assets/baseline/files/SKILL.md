@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.34
+  version: 1.4.35
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.34
+version: 1.4.35
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -36,10 +36,10 @@ version: 1.4.34
 3. 手动/定制命令：`--mode check|upgrade|publish|auto|audit`、`--auto-bump patch|minor|major`（本地内容有更新但版本号未递增时自动升版再发布）、`--dry-run`、`--remote-version x.y.z`（离线模拟）、`--force-publish`（确证内容已变但仍要重发同版本时）。
 4. **发布链离线审计（`--mode audit`）**：不联网，只核本机回执能否当证据 —— AUD-1 本地版本未落后于回执、AUD-2 历史版本严格递增、AUD-3 `versionId` 互不相同、AUD-4 无相同内容指纹的多版本（空转版本）、AUD-5 `zipBytes ≤ contentBytes`、AUD-6 回执 `zipBytes` 与磁盘 zip 实际字节一致。`status=audit-pass` 退出 0，`audit-fail` 退出 1 并列出失败项。平台只给 `latestVersion`、不给逐版本 versionId，跨端核对仍需 `skillhub install --force` 后逐文件比对；审计只解决「本机自证」这一半。
 5. **审计是门禁的一部分，不是可选命令**：`do_publish` 在打包**前**自审，脏回执（回退/空转/字节不符）→ `blocked-audit-fail` 直接阻断，不产出 zip；发布**后**（回执已写入）再自审一次，失败 → `published-audit-fail` 退出 1，并在结果里明说「包已上传、回执不可信、后续不要采信本机回执」。包一旦上传无法回滚，能做的只有把状态标红，绝不允许静默变绿。
-4. 发布门禁链：doctor → 技能全套回归 → `heal.sh verify/snapshot/integrity` → `skillhub publish --dry-run` → 发布 → 远端版本复核；任一失败即停，绝不发布未过门禁的包。
-5. **发布归属**：回执 `~/.skillhub/csiv_publish_receipts.json` 除版本与 `versionId` 外，还记 `contentFingerprint`（打包内容指纹）、`fileCount`、`zipBytes`、`uploadedAt`、`uploadedFrom`（哪个目录发的）与最近 10 条 `history`。判断「远端那个版本号上是不是我这份内容」只认指纹，不认版本号，也不认回执文件时间戳。
-5. 自动安装链：`skillhub search` 查远端版本 → `skillhub install --force` → 复核 `_meta.json` 版本 → `heal.sh verify` + `doctor.sh`；失败则 `--heal` 后复验并如实报告。
-6. **发布失败先分类，再决定要不要重试**：`do_publish` / `do_upgrade` 的失败结果除 `detail` 外必带 `failure_kind`（`deterministic|retryable|unknown`）、`failure_code`、`retryable`、`hint`、`attempts`（每次尝试的 rc 与归类）。
+6. 发布门禁链：doctor → 技能全套回归 → `heal.sh verify/snapshot/integrity` → `skillhub publish --dry-run` → 发布 → 远端版本复核；任一失败即停，绝不发布未过门禁的包。
+7. **发布归属**：回执 `~/.skillhub/csiv_publish_receipts.json` 除版本与 `versionId` 外，还记 `contentFingerprint`（打包内容指纹）、`fileCount`、`zipBytes`、`uploadedAt`、`uploadedFrom`（哪个目录发的）与最近 10 条 `history`。判断「远端那个版本号上是不是我这份内容」只认指纹，不认版本号，也不认回执文件时间戳。
+8. 自动安装链：`skillhub search` 查远端版本 → `skillhub install --force` → 复核 `_meta.json` 版本 → `heal.sh verify` + `doctor.sh`；失败则 `--heal` 后复验并如实报告。
+9. **发布失败先分类，再决定要不要重试**：`do_publish` / `do_upgrade` 的失败结果除 `detail` 外必带 `failure_kind`（`deterministic|retryable|unknown`）、`failure_code`、`retryable`、`hint`、`attempts`（每次尝试的 rc 与归类）。
    - `deterministic`：对包/版本/凭据的确定性拒绝 —— `400 不允许的文件类型`、`409 VERSION_EXISTS`、`未登录`、无权限。**禁止重试**，重试一百次还是同一个拒绝，只按 `hint` 改包、改版本号或重新登录。
    - `retryable`：网络类与 5xx（`WinError 10060`、超时、`502`）。退避 `5s / 15s / 30s`，最多 3 次，任一次成功即止。
    - `unknown`：**不重试**。不认识就不拿平台限流去赌，只报 `detail` 交人判断。
