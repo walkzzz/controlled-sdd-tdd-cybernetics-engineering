@@ -2927,6 +2927,90 @@ def test_mutation():
         {'status': o.get('status'), 'baselineExit': o.get('baselineExit')},
         expected='exit 2 / baseline-red / 无 MS 字段', actual=str(o.get('status')))
 
+    # MUT-005/006：非 Python 语言没有内置编译器，「变异后还能不能编译」必须外包给项目自己的
+    # 检查器（--syntax-cmd）。否则一个把语法改坏的变异会让用例命令失败 → 被算成 killed →
+    # MS 假性满分。这与 py_compile 兜底是同一件事，只是换了个语言的检查器。
+    # 这里用「假语言」模拟：checker.py 在源文件里出现 '-' 就退 1（相当于类型检查不过）。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'calc.mbtish').write_text('fn add(a, b) { return a + b }\n', encoding='utf-8', newline='\n')
+        (p / 'checker.py').write_text(
+            'import pathlib, sys\n'
+            'src = pathlib.Path("calc.mbtish").read_text(encoding="utf-8")\n'
+            'sys.exit(1 if "-" in src else 0)\n', encoding='utf-8', newline='\n')
+        (p / 'run.py').write_text('print("tests ok")\n', encoding='utf-8', newline='\n')
+        syntax = q(f'{sys.executable} checker.py')
+        r5 = run(f'{PY} {q(mut)} {q(p)} --files "*.mbtish" '
+                 f'--cmd {q(f"{sys.executable} run.py")} --syntax-cmd {syntax} --max 2')
+        o5 = json.loads(r5['stdout'])
+    rec('MUT-005', '变异', '非 Python：语法自检不通过判 invalid、不进分母，MS 判不可测而不是满分',
+        r5['exit_code'] == 3 and o5.get('invalid') == 1 and o5.get('valid') == 0
+        and o5.get('status') == 'insufficient-data' and o5.get('syntaxCmd'),
+        {'invalid': o5.get('invalid'), 'valid': o5.get('valid'), 'status': o5.get('status')},
+        expected='invalid=1 / valid=0 / insufficient-data',
+        actual='invalid=%s valid=%s status=%s' % (o5.get('invalid'), o5.get('valid'), o5.get('status')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'calc.mbtish').write_text('fn eq(a, b) { return a == b }\n', encoding='utf-8', newline='\n')
+        (p / 'checker.py').write_text('import sys\nsys.exit(0)\n', encoding='utf-8', newline='\n')
+        (p / 'run.py').write_text('import sys\nprint("tests ok")\n', encoding='utf-8', newline='\n')
+        syntax = q(f'{sys.executable} checker.py')
+        r6 = run(f'{PY} {q(mut)} {q(p)} --files "*.mbtish" '
+                 f'--cmd {q(f"{sys.executable} run.py")} --syntax-cmd {syntax} --max 2')
+        o6 = json.loads(r6['stdout'])
+    rec('MUT-006', '变异', '非 Python：语法自检通过时照常跑用例并把存活/杀死计入 MS',
+        r6['exit_code'] == 3 and o6.get('invalid') == 0 and o6.get('valid') == 1
+        and o6.get('MS') == 0.0 and o6.get('status') == 'weak' and o6.get('smallSample') is True,
+        {'invalid': o6.get('invalid'), 'valid': o6.get('valid'), 'MS': o6.get('MS'),
+         'status': o6.get('status'), 'smallSample': o6.get('smallSample')},
+        expected='invalid=0 / valid=1 / MS=0 / weak / smallSample',
+        actual=str(o6.get('MS')))
+
+    # MUT-007：注释行不是可变异点。实测成因：MoonBit 的 `/// - 返回 ...` 被当成变异点，
+    # 三个「变异」全存活 → MS=0.0，报告说「断言很弱」，真相是变异器改的是注释。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'src.mbtish').write_text(
+            '///|\n'
+            '/// - 返回 (状态码, 值)，仅在状态码为 0 时有效\n'
+            '// 普通行注释里的 a + b 不算变异点\n'
+            '# python 风格注释 a - b 也不算\n'
+            'fn add(a, b) { return a + b }\n', encoding='utf-8', newline='\n')
+        (p / 'run.py').write_text('print("ok")\n', encoding='utf-8', newline='\n')
+        r7 = run(f'{PY} {q(mut)} {q(p)} --files "*.mbtish" '
+                 f'--cmd {q(f"{sys.executable} run.py")} --max 5')
+        o7 = json.loads(r7['stdout'])
+    rec('MUT-007', '变异', '注释行（///、//、#）不得成为变异点，只数真正的代码行',
+        o7.get('candidates') == 1 and [x['line'] for x in o7.get('results') or []] == [5],
+        {'candidates': o7.get('candidates'),
+         'lines': [x['line'] for x in o7.get('results') or []]},
+        expected='candidates=1 且只变异第 5 行',
+        actual='candidates=%s lines=%s' % (o7.get('candidates'),
+                                          [x['line'] for x in o7.get('results') or []]))
+
+    # MUT-008：字符串字面量里的算符也不是可变异点——改 `"a + b"` 里的加号不改变任何行为
+    # （必然 survived），改消息拼接则类型错误（invalid），两者都在稀释 MS。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'msg.mbtish').write_text(
+            'fn f(x) {\n'
+            '  let label = "期望 3 个输入 + 实际写法"\n'
+            '  let sum = x + 1\n'
+            '  return [label, sum]\n'
+            '}\n', encoding='utf-8', newline='\n')
+        (p / 'run.py').write_text('print("ok")\n', encoding='utf-8', newline='\n')
+        r8 = run(f'{PY} {q(mut)} {q(p)} --files "*.mbtish" '
+                 f'--cmd {q(f"{sys.executable} run.py")} --max 5')
+        o8 = json.loads(r8['stdout'])
+    rec('MUT-008', '变异', '字符串字面量内的算符不算变异点（只数第 3 行的真代码）',
+        o8.get('candidates') == 1 and [x['line'] for x in o8.get('results') or []] == [3],
+        {'candidates': o8.get('candidates'),
+         'lines': [x['line'] for x in o8.get('results') or []]},
+        expected='candidates=1 且只变异第 3 行',
+        actual='candidates=%s lines=%s' % (o8.get('candidates'),
+                                          [x['line'] for x in o8.get('results') or []]))
+
 
 def test_import_shadow():
     """IDE-002：函数内重复导入一个模块级已导入的名字，会在该函数里「遮蔽」它。

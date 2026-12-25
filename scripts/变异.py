@@ -18,6 +18,8 @@
 
 用法：
   python scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q" [--max 20] [--write]
+  python scripts/变异.py <项目根> --files "core/*.mbt" --cmd "moon test --target wasm core" \
+      --syntax-cmd "moon check --target wasm"      # 非 Python：交给项目自己的语法/类型检查
 退出码：0 = MS ≥ 阈值；3 = MS < 阈值或有效变异为 0（不可测也要亮出来，不当通过）。
 """
 from __future__ import annotations
@@ -37,6 +39,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 MS_THRESHOLD = 0.60
+MIN_VALID = 5   # 有效变异少于这个数，MS 只作趋势（分母太小时 100% 没有统计意义）
 SKIP_DIRS = {".git", ".csiv", "node_modules", "__pycache__", "_build", "target", "dist", "build"}
 
 # 只做「语义明确可变」的替换：比较符、布尔连接、算术、真假常量。
@@ -47,6 +50,13 @@ OPERATORS: List[Tuple[str, str]] = [
     (" + ", " - "), (" - ", " + "), (" * ", " / "),
 ]
 _TOKEN_RE = re.compile(r"(==|!=|<=|>=|\s+and\s+|\s+or\s+|\bTrue\b|\bFalse\b|\s[+\-*/]\s)")
+
+# 注释行不是可变异点：改注释文字不会改变行为，跑出来必然「存活」，
+# 只会把 MS 稀释成一个既不反映断言强度、也不反映代码质量的数字。
+# 2026-12-25 实测（cann.mbt 的 MoonBit 代码）：原过滤只认 `#`，于是 `core/acl_api.mbt`
+# 第 5/6/8 行的 `/// - 返回 ...` 文档注释被当成变异点，三个变异全部存活，MS 报 0.0——
+# 而同一仓库 python 侧 MS 是 100%。报告写着「断言很弱」，真相是「变异器找错了地方」。
+COMMENT_PREFIXES = ("#", "//", "--", "/*", "*", ";", "%")
 
 
 def _utf8_stdio() -> None:
@@ -61,6 +71,19 @@ def utcnow() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _token_outside_string(line: str, token: str) -> bool:
+    """token 的首次出现是否在字符串字面量**之外**。
+
+    为什么需要：把错误提示里的 `"期望 3 个输入" + x` 改成 `- x` 会直接类型错误（被判 invalid），
+    把 `"a + b"` 里的加号改掉则什么行为都没变（必然 survived）——两种都不是「断言强度」的证据。
+    2026-12-25 实测（cann.mbt 的 MoonBit 代码）：core/cann_error.mbt 第 41-44 行的消息拼接
+    全被判 invalid，分母只剩 1 个有效变异，MS=1.0 却只由一个样本支撑——数字对，证据薄。
+    判据：数 token 之前的引号个数，奇数说明它在字符串里。
+    """
+    n = line.count('"', 0, line.find(token))
+    return n % 2 == 0
+
+
 def iter_candidates(root: Path, pattern: str) -> List[Tuple[Path, int, str, str]]:
     """列出可变异位置：(文件, 行号, 原文, 变异后)。只取每行第一个可替换 token。"""
     out: List[Tuple[Path, int, str, str]] = []
@@ -72,10 +95,12 @@ def iter_candidates(root: Path, pattern: str) -> List[Tuple[Path, int, str, str]
         except (OSError, UnicodeDecodeError):
             continue
         for i, line in enumerate(lines, start=1):
-            if line.lstrip().startswith("#") or not _TOKEN_RE.search(line):
+            stripped = line.lstrip()
+            # 注释行跳过（多语言前缀，见 COMMENT_PREFIXES 的实测成因）
+            if not stripped or stripped.startswith(COMMENT_PREFIXES) or not _TOKEN_RE.search(line):
                 continue
             for old, new in OPERATORS:
-                if old in line:
+                if old in line and _token_outside_string(line, old):
                     out.append((f, i, old, new))
                     break
     return out
@@ -133,7 +158,7 @@ def clear_pycache(root: Path) -> int:
 
 
 def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
-                seed: Optional[int] = None) -> Dict[str, Any]:
+                seed: Optional[int] = None, syntax_cmd: Optional[str] = None) -> Dict[str, Any]:
     cands = iter_candidates(project, pattern)
     if not cands:
         return {"status": "insufficient-data",
@@ -145,6 +170,7 @@ def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
     results = []
     killed = survived = invalid = 0
     cmd = _load_module("命令行.py").quote_exe(cmd)
+    syntax = _load_module("命令行.py").quote_exe(syntax_cmd) if syntax_cmd else None
     with tempfile.TemporaryDirectory() as d:
         work = Path(d) / "mutant"
         shutil.copytree(project, work, ignore=shutil.ignore_patterns(*SKIP_DIRS), dirs_exist_ok=False)
@@ -172,16 +198,33 @@ def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
                                 "verdict": "skipped", "note": "该行在副本中不含目标 token"})
                 continue
             bad = False
+            note_bad = "变异后语法不成立，不计入分母"
             try:
                 if target.suffix == ".py":
                     try:
                         py_compile.compile(str(target), doraise=True, cfile=str(Path(d) / "m.pyc"))
                     except py_compile.PyCompileError:
                         bad = True
+                if not bad and syntax:
+                    # 非 Python 语言没有内置编译器：把「语法/类型是否还成立」外包给项目自己的
+                    # 检查器（moon check / go build / tsc --noEmit）。它非 0 就说明这个变异
+                    # 连编译都过不去，跑用例只会得到「命令失败」，那不是断言抓住了它。
+                    clear_pycache(work)
+                    try:
+                        chk = subprocess.run(syntax, shell=True, cwd=str(work), capture_output=True,
+                                             text=True, encoding="utf-8", errors="replace",
+                                             timeout=max(1, timeout), env=env)
+                        if chk.returncode != 0:
+                            bad = True
+                            note_bad = ("语法/类型检查不通过（%s exit=%d），不计入分母"
+                                        % (syntax_cmd, int(chk.returncode)))
+                    except subprocess.TimeoutExpired:
+                        bad = True
+                        note_bad = "语法/类型检查超时（%s），不计入分母" % syntax_cmd
                 if bad:
                     invalid += 1
                     results.append({"file": str(f), "line": lineno, "mutation": "%s→%s" % (old, new),
-                                    "verdict": "invalid", "note": "变异后语法不成立，不计入分母"})
+                                    "verdict": "invalid", "note": note_bad})
                 else:
                     clear_pycache(work)
                     try:
@@ -206,11 +249,17 @@ def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
     valid = killed + survived
     ms = round(killed / valid, 4) if valid else None
     out: Dict[str, Any] = {"at": utcnow(), "project": str(project), "pattern": pattern, "cmd": cmd,
-                           "candidates": len(cands), "sampled": len(picked),
+                           "syntaxCmd": syntax_cmd, "candidates": len(cands), "sampled": len(picked),
                            "killed": killed, "survived": survived, "invalid": invalid,
                            "valid": valid, "MS": ms, "threshold": MS_THRESHOLD,
                            "survivors": [r for r in results if r["verdict"] == "survived"][:10],
                            "results": results}
+    # 分母太小就别让 MS 冒充结论：MS=1.0 可能只是「2 个变异都死了」，
+    # 这既不能说断言硬，也不该拿去做门禁证据（理论 §6.4 要的是趋势，不是单点）。
+    if ms is not None and valid < MIN_VALID:
+        out["smallSample"] = True
+        out["note"] = ("有效变异只有 %d 个（<%d）：MS=%.2f 仅作趋势，不能当定律 3 的达标证据；"
+                       "加大 --files 覆盖面或换更强的用例集" % (valid, MIN_VALID, ms))
     if ms is None:
         out["status"] = "insufficient-data"
         out["note"] = "有效变异为 0：MS 不可测（不进分母的东西不能变成「满分」）"
@@ -232,6 +281,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--max", type=int, default=20, help="最多跑多少个变异（默认 20，够看趋势）")
     ap.add_argument("--timeout", type=int, default=120, help="单个变异的超时秒数")
     ap.add_argument("--seed", type=int, help="抽样种子（可复现）")
+    ap.add_argument("--syntax-cmd", default=None,
+                    help="变异后的语法/类型自检命令（如 'moon check --target wasm'、'tsc --noEmit'）；"
+                         "非 0 判 invalid、不进分母。Python 文件始终另有 py_compile 兜底")
     ap.add_argument("--write", action="store_true", help="写 .csiv/变异.json")
     args = ap.parse_args(argv)
 
@@ -239,7 +291,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not project.is_dir():
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
         return 2
-    out = run_mutants(project, args.files, args.cmd, args.max, args.timeout, args.seed)
+    out = run_mutants(project, args.files, args.cmd, args.max, args.timeout, args.seed,
+                      args.syntax_cmd)
     if args.write:
         p = project / ".csiv" / "变异.json"
         p.parent.mkdir(parents=True, exist_ok=True)
