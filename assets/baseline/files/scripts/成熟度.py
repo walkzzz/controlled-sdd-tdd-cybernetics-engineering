@@ -147,6 +147,16 @@ def apply_declare(layers: Dict[str, Dict[str, Any]], declare: Dict[str, Any]) ->
     return layers
 
 
+def projected_fit(level: str, mode: str) -> str:
+    """若把门禁调到 mode，该成熟度下会长成什么样。
+
+    必须按「请求的强度」算，不能拿「当前强度的适配」当结论：M1 项目当前没门禁，
+    `gate_fit` 是「有效」（低强度对 M1 确实有效），但这不代表可以一步跳到 block——
+    那是高对 M1 = 被绕过。接线与度量门都靠这个函数做定律 4 的前置判断。
+    """
+    return FIT[level][{"none": "低", "alarm": "中", "block": "高"}[mode]]
+
+
 def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     layers = {"L1": probe_l1(project), "L2": probe_l2(project),
               "L3": probe_l3(project), "L4": probe_l4(project)}
@@ -159,7 +169,7 @@ def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str,
     adaptive = tweaks >= 2
     level = level_from_layers(layers, adaptive)
     strength = layers["L3"]["gate_mode"]
-    fit = FIT[level][{ "none": "低", "alarm": "中", "block": "高"}[strength]]
+    fit = projected_fit(level, strength)
     gaps = [{"layer": k, "note": v["note"]} for k, v in layers.items()
             if not v["present"] and v.get("note")]
     return {"project": str(project), "level": level, "level_name": LEVEL_NAME[level],

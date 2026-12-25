@@ -40,6 +40,8 @@ python scripts/sync_publish.py --mode audit
 ```bash
 python scripts/度量.py <项目根> --input 观测.json --write   # 算 H 并留档，缺数据报 insufficient-data
 python scripts/成熟度.py <项目根>                            # 定级 M1-M5 并判门禁适配（定律 4）
+python scripts/结构体检.py 层级.json                         # 判金字塔形状 / 内环速度 / 断言密度（定律 2）
+python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 才落 L1/L2/L3
 bash scripts/gate.sh M <项目根>                              # 有 gate_mode 时自动过 度量门.py
 ```
 

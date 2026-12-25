@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.6.0
+  version: 1.7.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.6.0
+version: 1.7.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -217,6 +217,10 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 **成熟度与跃迁**：M1 随机 → M2 规范 → M3 度量 → M4 闭环 → M5 自适应，**每格只跨一级**。落地顺序 P0 立标 → P1 观测 → P2 门禁（先告警）→ P3 稳内环 → P4 通外环 → P5 自适应；跨级上强度等于自造「被绕过的规则」。四层与成熟度的对应、以及本 Skill 0–5 分级的换算表见 `references/system-theory.md` 附录 D。
 
 **六类失效模式自查**（写完就说完成之前逐条过）：反馈断裂（做完不知道有没有用）· 结构倒挂（E2E 多、单测少）· 门禁虚设（集体绕过）· 指标操纵（覆盖达标但缺陷频发）· 噪声淹没（红灯没人管）· 局部最优（单测全绿、集成崩）。
+
+其中两条已经由脚本判定，不再靠自觉：`scripts/结构体检.py` 吃 unit/api/e2e 的用例数、时长与断言数，判形状（E2E 占比 >20% 即倒挂）、内环速度（单测 >5 分钟即反馈断裂风险）与断言密度（<1 即僵尸用例），并给分层动作；`scripts/度量门.py` 判门禁是否真的在拦。
+
+**新项目接线**：`python3 scripts/接线.py <项目根> --risk b2b`（默认 dry-run，只打印计划），加 `--apply` 才落 L1 准出判据、L2 空档案、L3 `gate_mode: alarm`。它不覆盖已有判据、不改人定过的 `gate_mode`；请求 `block` 但按请求强度算出的适配不是「有效」时拒绝（退出 4）。定律 4 判的是**请求强度下的适配**，不是当前适配——M1 没门禁时 `gate_fit` 本就是「有效」，但这不代表能一步跳到 block。
 
 **阈值起点（理论附录 B.1，`度量.py --risk` 对应）**：内部工具 cΔ ≥ 60% / e ≤ 15% / tfb ≤ 15 min / f ≤ 5%；B2B SaaS ≥ 80% / ≤ 8% / ≤ 10 min / ≤ 2%；金融基础设施 ≥ 90% / ≤ 3% / ≤ 5 min / ≤ 1%。阈值是起点不是终点：连续两周 H 上升才允许小幅放宽，跌破预警线立即收紧，每次调整留档。
 

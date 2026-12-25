@@ -1739,6 +1739,92 @@ def test_metrics_gate():
         actual=f"{strict['exit_code']}/{good['exit_code']}/{loose['exit_code']}")
 
 
+def test_structure_and_wiring():
+    """STR-001..003 + WIR-001..003：§8 的失效模式与 L1/L3 接线都必须可算、可拒。
+
+    结构倒挂是「测了很多却没人等」的根源（定律 2），接线是四层里最容易被跳过的一步。
+    三条结构用例钉住形状判据，三条接线用例钉住「默认不写、不覆盖人定过的强度、定律 4 拒绝上 block」。
+    """
+    st = SKILL / 'scripts' / '结构体检.py'
+    good = {"unit": {"count": 320, "minutes": 4, "asserts": 960},
+            "api": {"count": 70, "minutes": 10, "asserts": 210},
+            "e2e": {"count": 20, "minutes": 40, "asserts": 60}}
+    bad = {"unit": {"count": 40, "minutes": 3, "asserts": 30},
+           "api": {"count": 60, "minutes": 20, "asserts": 60},
+           "e2e": {"count": 100, "minutes": 200, "asserts": 80}}
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / 'good.json'
+        f.write_text(json.dumps(good), encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(st)} {q(f)} --json')
+        j = json.loads(r['stdout'])
+    rec('STR-001', '结构', '金字塔形状（e2e 5%）判健康、退出 0，并给出分层依据',
+        r['exit_code'] == 0 and j['shape'] == '健康' and j['status'] == 'ok'
+        and any('定律 2' in a['basis'] for a in j['actions']),
+        {'exit': r['exit_code'], 'shape': j['shape'], 'e2e': j['e2eShare'],
+         'actions': [a['action'][:40] for a in j['actions']]},
+        expected='健康 / exit 0', actual=f"{j['shape']}/{r['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / 'bad.json'
+        f.write_text(json.dumps(bad), encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(st)} {q(f)} --json')
+        j = json.loads(r['stdout'])
+    rec('STR-002', '结构', 'E2E 占 50% 判「倒挂」退出 3，并命中 §8 失效模式②与断言密度告警',
+        r['exit_code'] == 3 and j['shape'] == '倒挂' and j['status'] == 'structure-suspect'
+        and any('结构倒挂' in x for x in j['failureModes'])
+        and any('断言密度' in a['basis'] or '僵尸' in a['action'] for a in j['actions']),
+        {'exit': r['exit_code'], 'shape': j['shape'], 'modes': j['failureModes'],
+         'density': j['assertDensity']},
+        expected='倒挂 / exit 3 / 含结构倒挂与断言动作', actual=f"{j['shape']}/{r['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / 'empty.json'
+        f.write_text(json.dumps({"unit": {"count": 0}}), encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(st)} {q(f)} --json')
+    rec('STR-003', '结构', '层级统计为空时判 insufficient-data 退出 2，不给出健康结论',
+        r['exit_code'] == 2 and 'insufficient-data' in r['stdout'],
+        {'exit': r['exit_code'], 'out': r['stdout'][-160:]},
+        expected='exit 2 / insufficient-data', actual=str(r['exit_code']))
+
+    wr = SKILL / 'scripts' / '接线.py'
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = run(f'{PY} {q(wr)} {q(p)} --risk b2b')
+        j = json.loads(r['stdout'])
+        wrote = (p / 'docs' / '准出判据.md').exists() or (p / '.csiv').exists()
+    rec('WIR-001', '接线', '默认 dry-run：只打印计划，一个文件都不落盘',
+        r['exit_code'] == 0 and j['status'] == 'dry-run' and not wrote
+        and {w['path'] for w in j['writes']} == {'docs/准出判据.md', '.csiv/metrics.json', '.csiv/state.json'},
+        {'exit': r['exit_code'], 'writes': [w['path'] for w in j['writes']], 'wrote': wrote},
+        expected='dry-run / 未写盘', actual=f"{j['status']}/{wrote}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r1 = run(f'{PY} {q(wr)} {q(p)} --risk internal --apply')
+        ec = (p / 'docs' / '准出判据.md').read_text(encoding='utf-8')
+        sname = json.loads((p / '.csiv' / 'state.json').read_text(encoding='utf-8'))
+        r2 = run(f'{PY} {q(wr)} {q(p)} --risk financial --apply')
+        j2 = json.loads(r2['stdout'])
+        mode_after = json.loads((p / '.csiv' / 'state.json').read_text(encoding='utf-8'))['gate_mode']
+    rec('WIR-002', '接线', '--apply 生成 L1/L2/L3 三件；二次运行不覆盖人定过的 gate_mode 与判据',
+        r1['exit_code'] == 0 and '≥ 60%' in ec and sname['gate_mode'] == 'alarm'
+        and r2['exit_code'] == 0 and mode_after == 'alarm'
+        and any('不覆盖' in s['why'] for s in j2['skipped']),
+        {'first': r1['exit_code'], 'second': r2['exit_code'], 'mode': mode_after,
+         'skipped': [s['path'] for s in j2['skipped']]},
+        expected='apply 成功；二次运行 skipped 且 gate_mode 保持 alarm',
+        actual=f"{r1['exit_code']}/{r2['exit_code']}/{mode_after}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = run(f'{PY} {q(wr)} {q(p)} --mode block --apply')
+        st_exists = (p / '.csiv' / 'state.json').exists()
+    rec('WIR-003', '接线', '定律 4：空项目请求 block 时拒绝接线（退出 4）且不落盘',
+        r['exit_code'] == 4 and 'refused-by-maturity' in r['stdout'] and not st_exists,
+        {'exit': r['exit_code'], 'out': r['stdout'][-200:], 'wrote': st_exists},
+        expected='exit 4 / 未写盘', actual=f"{r['exit_code']}/{st_exists}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1760,6 +1846,7 @@ def main():
     test_metrics_theory()
     test_maturity_gate_fit()
     test_metrics_gate()
+    test_structure_and_wiring()
     test_license_terms()
     test_line_endings()
     test_retro_close()

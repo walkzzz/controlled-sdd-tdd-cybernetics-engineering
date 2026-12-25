@@ -148,10 +148,12 @@ def main(argv: Optional[list] = None) -> int:
     if args.strict_fit or mode == "block":
         mo = _load("成熟度.py")
         a = mo.assess(project)
-        fit = {"level": a["level"], "gate_fit": a["gate_fit"]}
-        if mode == "block" and a["gate_fit"] != "有效":
+        fit = {"level": a["level"], "gate_fit": a["gate_fit"],
+               "projectedFit": mo.projected_fit(a["level"], mode)}
+        if mode == "block" and fit["projectedFit"] != "有效":
+            proj = fit["projectedFit"]
             out = {"status": "refused-by-maturity", "mode": mode, "H": mat["H"],
-                   "level": a["level"], "gate_fit": a["gate_fit"],
+                   "level": a["level"], "gate_fit": a["gate_fit"], "projectedFit": proj,
                    "reason": "定律 4：门禁强度超过成熟度必被绕过（%s 上 block = %s）"
                              % (a["level"], a["gate_fit"]),
                    "nextStep": "先按告警态跑，命中率 ≥ 50%% 且误报 ≤ 20%% 再升阻断；缺口：%s"
