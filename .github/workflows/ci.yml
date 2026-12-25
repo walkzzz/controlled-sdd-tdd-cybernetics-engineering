@@ -1,0 +1,56 @@
+name: csiv
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  suite:
+    name: 回归（${{ matrix.os }} / py${{ matrix.python }}）
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 环境自述
+        shell: bash
+        run: |
+          python -c "import sys; print(sys.version)"
+          bash --version | head -1
+          uname -a || true
+
+      - name: 基线自洽（不联网）
+        shell: bash
+        run: |
+          bash scripts/heal.sh verify
+
+      - name: 全套回归
+        shell: bash
+        run: |
+          python scripts/运行全套测试.py
+
+      - name: 发布链离线审计
+        shell: bash
+        run: |
+          python scripts/sync_publish.py --mode audit
+
+      - name: 保存证据
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: csiv-evidence-${{ matrix.os }}
+          path: scripts/测试与证据/结果.json
+          if-no-files-found: warn

@@ -912,6 +912,8 @@ def test_pack_hygiene():
     (root / '.git' / 'config').write_text('[core]\n', encoding='utf-8')
     (root / '.git' / 'objects' / 'deadbeef').write_bytes(b'\x00' * 2048)
     (root / '.gitignore').write_text('x\n', encoding='utf-8')
+    (root / '.github' / 'workflows').mkdir(parents=True, exist_ok=True)
+    (root / '.github' / 'workflows' / 'ci.yml').write_text('on: push\n', encoding='utf-8')
 
     expect_files = [skill_md, ref] + [root / s for s in
                                       ['scripts/doctor.sh', 'scripts/自愈.py', 'scripts/sync_publish.py',
@@ -923,7 +925,8 @@ def test_pack_hygiene():
     ok = (n == expect_n and b == expect_bytes
           and sp.pkg_excluded(Path('.git/config'))
           and sp.pkg_excluded(Path('.git/objects/deadbeef'))
-          and sp.pkg_excluded(Path('.gitignore')))
+          and sp.pkg_excluded(Path('.gitignore'))
+          and sp.pkg_excluded(Path('.github/workflows/ci.yml')))
     rec('PKG-001', '发布', '`.git` 与仓库元数据不进包（指纹只算技能内容）', ok,
         {'files': n, 'bytes': b, 'expect_files': expect_n, 'expect_bytes': expect_bytes,
          'git_excluded': sp.pkg_excluded(Path('.git/config'))},

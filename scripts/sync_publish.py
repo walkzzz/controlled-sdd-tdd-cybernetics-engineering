@@ -173,7 +173,7 @@ def receipt_same_content(rcpt: Any, fingerprint: Optional[str]) -> Optional[bool
 
 
 _PKG_IGNORE_NAMES = ("__pycache__", "*.pyc", "*.heal.tmp", "skills_publish", ".csiv",
-                     ".git", ".gitignore", ".gitattributes")
+                     ".git", ".gitignore", ".gitattributes", ".github")
 _PKG_IGNORE_DIRS = ("scripts/测试与证据",)
 
 
@@ -192,6 +192,8 @@ def pkg_excluded(rel: "Path") -> bool:
     if any(posix == d or posix.startswith(d + "/") for d in _PKG_IGNORE_DIRS):
         return True
     if ".git" in rel.parts or rel.name in (".gitignore", ".gitattributes"):
+        return True
+    if rel.parts and rel.parts[0] == ".github":
         return True
     if rel.name == "__pycache__" or rel.suffix in (".pyc",) or rel.name.endswith(".heal.tmp"):
         return True
