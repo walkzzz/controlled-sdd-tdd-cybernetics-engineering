@@ -5,7 +5,7 @@
 仅依赖标准库（yaml 可选）。SKILL 路径由环境变量 CSIV_SKILL 指定。
 """
 from __future__ import annotations
-import json, os, shlex, shutil, subprocess, tempfile, time, sys, hashlib, importlib.util
+import json, os, shlex, shutil, subprocess, tempfile, time, sys, hashlib, importlib.util, zipfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -856,6 +856,66 @@ def test_release_audit():
     shutil.rmtree(d, ignore_errors=True)
 
 
+def test_pack_hygiene():
+    """仓库元数据不得进包：技能目录一旦纳入 git，`.git/` 会把指纹和包体积一起带偏。
+
+    实测（2026-12-25）：加 git 后打包从 66 文件/457,213 B 变成 137 文件/611,205 B，
+    多出的 69 个文件全是 git 对象；且每次 commit 都改写 `contentFingerprint`，
+    「内容没变，只是版本号落后」这个判据直接失效。
+    """
+    d = tempfile.mkdtemp(prefix='csiv_pkg_')
+    spec = importlib.util.spec_from_file_location("csiv_sp_pkg", SKILL / "scripts" / "sync_publish.py")
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+    root = Path(d) / 'sk'
+    (root / 'scripts').mkdir(parents=True, exist_ok=True)
+    (root / 'references').mkdir(parents=True, exist_ok=True)
+    (root / 'assets' / 'baseline').mkdir(parents=True, exist_ok=True)
+    skill_md = root / 'SKILL.md'
+    skill_md.write_text('---\nname: x\nversion: 1.0.0\n---\n', encoding='utf-8')
+    ref = root / 'references' / 'a.md'
+    ref.write_text('x', encoding='utf-8')
+    # stage_and_pack 有「必需条目」自检，夹具必须凑齐这 5 个才谈得上验证排除规则
+    for stub in ['scripts/doctor.sh', 'scripts/自愈.py', 'scripts/sync_publish.py',
+                 'assets/baseline/MANIFEST.json']:
+        (root / stub).write_text('', encoding='utf-8')
+    (root / '.git' / 'objects').mkdir(parents=True, exist_ok=True)
+    (root / '.git' / 'config').write_text('[core]\n', encoding='utf-8')
+    (root / '.git' / 'objects' / 'deadbeef').write_bytes(b'\x00' * 2048)
+    (root / '.gitignore').write_text('x\n', encoding='utf-8')
+
+    expect_files = [skill_md, ref] + [root / s for s in
+                                      ['scripts/doctor.sh', 'scripts/自愈.py', 'scripts/sync_publish.py',
+                                       'assets/baseline/MANIFEST.json']]
+    expect_n = len(expect_files)
+    expect_bytes = sum(p.stat().st_size for p in expect_files)
+
+    fp, n, b = sp.content_fingerprint(root)
+    ok = (n == expect_n and b == expect_bytes
+          and sp.pkg_excluded(Path('.git/config'))
+          and sp.pkg_excluded(Path('.git/objects/deadbeef'))
+          and sp.pkg_excluded(Path('.gitignore')))
+    rec('PKG-001', '发布', '`.git` 与仓库元数据不进包（指纹只算技能内容）', ok,
+        {'files': n, 'bytes': b, 'expect_files': expect_n, 'expect_bytes': expect_bytes,
+         'git_excluded': sp.pkg_excluded(Path('.git/config'))},
+        expected=f'files={expect_n} bytes={expect_bytes}，.git 与 .gitignore 均被排除',
+        actual=f"files={n} bytes={b}")
+
+    # PKG-002：排除规则变了但 zip 没跟着变，是这类 bug 的经典形态 —— 两处必须同源。
+    zpath = Path(d) / 'out.zip'
+    ok_pack, info = sp.stage_and_pack(root, zpath)
+    with zipfile.ZipFile(zpath) as z:
+        names = z.namelist()
+    no_git = not any('.git' in nm for nm in names)
+    rec('PKG-002', '发布', '打包实际条目不变量：zip 内无 .git，且 fileCount 与指纹口径一致',
+        ok_pack and no_git and info.get('fileCount') == n and len(names) == n,
+        {'zip_entries': names, 'fileCount': info.get('fileCount'), 'fp_files': n,
+         'desc': info.get('desc')},
+        expected='zip 内无 .git 条目，条目数 == fileCount == 指纹文件数',
+        actual=f"entries={len(names)} fileCount={info.get('fileCount')} fp={n}")
+    shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -864,6 +924,7 @@ def main():
     test_release_discipline()
     test_release_provenance()
     test_release_audit()
+    test_pack_hygiene()
     test_retro_close()
     test_exit_contract()
     bases = test_scale(); test_state_machine(); test_concurrency(bases); test_compat_ci()

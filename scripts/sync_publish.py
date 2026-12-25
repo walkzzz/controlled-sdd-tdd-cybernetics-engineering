@@ -172,7 +172,8 @@ def receipt_same_content(rcpt: Any, fingerprint: Optional[str]) -> Optional[bool
     return old == fingerprint
 
 
-_PKG_IGNORE_NAMES = ("__pycache__", "*.pyc", "*.heal.tmp", "skills_publish", ".csiv")
+_PKG_IGNORE_NAMES = ("__pycache__", "*.pyc", "*.heal.tmp", "skills_publish", ".csiv",
+                     ".git", ".gitignore", ".gitattributes")
 _PKG_IGNORE_DIRS = ("scripts/测试与证据",)
 
 
@@ -182,9 +183,15 @@ def pkg_excluded(rel: "Path") -> bool:
     v1.4.16：`scripts/测试与证据/结果.json` 原先会被打进包，而它每跑一次回归就重写，
     于是同一份技能内容每次打包字节数都不同（实测 186,887 → 187,189 B），
     内容指纹随之抖动——「这份包是不是我发的」这个判据直接失效。
+
+    v1.4.21：技能目录被纳入 git 之后，`.git/` 若不排除就会被整个打进发布包
+    （实测 66 → 137 文件、457,213 → 611,205 B，多出的 69 个全是 git 对象），
+    而且每次 commit 都会改写指纹，让「内容没变」这件事再也测不出来。
     """
     posix = rel.as_posix()
     if any(posix == d or posix.startswith(d + "/") for d in _PKG_IGNORE_DIRS):
+        return True
+    if ".git" in rel.parts or rel.name in (".gitignore", ".gitattributes"):
         return True
     if rel.name == "__pycache__" or rel.suffix in (".pyc",) or rel.name.endswith(".heal.tmp"):
         return True
