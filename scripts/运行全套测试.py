@@ -2353,6 +2353,85 @@ def test_layer_bridge_gaps():
         expected='单测时长：未采集（…）', actual='None' if '单测时长：None' in text else '未采集')
 
 
+def test_backfill_fields():
+    """FIL-001..003：补 found_at / closed_at 只能靠人给事实，工具只管收表。
+
+    这三条钉住的是「不许推断」：模板不预填、来源标记整份拒、时间线倒置整份拒。
+    如果哪天有人为了方便加了「按 stage 推 found_at」，FIL-001 不会发现——
+    所以 FIL-003 专门把 derivedFrom 当作非法输入来测。
+    """
+    import shutil
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "T-1", "at": "2026-12-01T09:00:00+08:00", "status": "closed",
+             "severity": "major", "resolution": "已加回归用例", "summary": "一"},
+            {"id": "T-2", "at": "2026-12-02T09:00:00+08:00", "status": "open",
+             "severity": "minor", "summary": "二"}]})
+        bf = SKILL / 'scripts' / '补字段.py'
+        tpl = p / '.csiv' / '待补.json'
+        r0 = run(f'{PY} {q(bf)} {q(p)} --template {q(tpl)}')
+        t = json.loads(tpl.read_text(encoding='utf-8'))
+        r1 = run(f'{PY} {q(bf)} {q(p)} --json')
+        g = json.loads(r1['stdout'])
+    rec('FIL-001', '补字段', '模板给全部 id，两字段一律 null（不预填、不批量）',
+        r0['exit_code'] == 0 and set(t['fills']) == {'T-1', 'T-2'}
+        and all(v['found_at'] is None and v['closed_at'] is None for v in t['fills'].values())
+        and g['status'] == 'ok' and g['missing'] == {'found_at': 2, 'closed_at': 2},
+        {'ids': sorted(t['fills']), 'missing': g['missing']},
+        expected='两 id、全 null、缺口 2/2', actual=str(g['missing']))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "T-1", "at": "2026-12-01T09:00:00+08:00", "status": "closed",
+             "severity": "major", "resolution": "已加回归用例"},
+            {"id": "T-2", "at": "2026-12-02T09:00:00+08:00", "status": "open", "severity": "minor"}]})
+        fill = p / '.csiv' / 'fill.json'
+        _wj(fill, {"fills": {"T-1": {"found_at": "2026-11-30T10:00:00+08:00",
+                                     "closed_at": "2026-12-01T12:00:00+08:00"},
+                             "T-2": {"found_at": None, "closed_at": None}}})
+        r = run(f'{PY} {q(SKILL/"scripts"/"补字段.py")} {q(p)} --apply {q(fill)}')
+        out = json.loads(r['stdout'])
+        led = json.loads((p / '.csiv' / 'issues.json').read_text(encoding='utf-8'))
+        row = [i for i in led['issues'] if i['id'] == 'T-1'][0]
+    rec('FIL-002', '补字段', '合法填充写回台账，其余字段与未填条目保持原样',
+        r['exit_code'] == 0 and out['written'] == 2
+        and row['found_at'] == '2026-11-30T10:00:00+08:00'
+        and row['resolution'] == '已加回归用例'
+        and out['missingAfter'] == {'found_at': 1, 'closed_at': 1},
+        {'written': out['written'], 'missingAfter': out['missingAfter']},
+        expected='写 2 个字段、缺口降到 1/1', actual=str(out['written']))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "T-1", "at": "2026-12-01T09:00:00+08:00", "status": "closed", "severity": "major"}]})
+        before = (p / '.csiv' / 'issues.json').read_bytes()
+        bf = SKILL / 'scripts' / '补字段.py'
+        cases = {
+            'derived': {"fills": {"T-1": {"found_at": "2026-11-30T10:00:00+08:00",
+                                          "derivedFrom": "stage == RELEASE"}}},
+            'badtime': {"fills": {"T-1": {"found_at": "去年十一月"}}},
+            'inverted': {"fills": {"T-1": {"found_at": "2026-12-05T10:00:00+08:00",
+                                           "closed_at": "2026-12-01T12:00:00+08:00"}}},
+        }
+        codes = {}
+        for name, body in cases.items():
+            f = p / '.csiv' / (name + '.json')
+            _wj(f, body)
+            rr = run(f'{PY} {q(bf)} {q(p)} --apply {q(f)}')
+            codes[name] = (rr['exit_code'], json.loads(rr['stdout'])['status'])
+        unchanged = (p / '.csiv' / 'issues.json').read_bytes() == before
+    rec('FIL-003', '补字段', '推断来源、非法时间、时间线倒置一律整份拒绝且不改台账',
+        all(c == (2, 'rejected') for c in codes.values()) and unchanged,
+        {'codes': codes, 'ledgerUnchanged': unchanged},
+        expected='三份全 rejected 退 2，台账字节不变', actual=str(codes))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2384,6 +2463,7 @@ def main():
     test_trend_and_autolayers()
     test_layers_skeleton()
     test_layer_bridge_gaps()
+    test_backfill_fields()
     test_license_terms()
     test_line_endings()
     test_retro_close()

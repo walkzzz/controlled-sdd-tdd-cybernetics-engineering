@@ -52,6 +52,7 @@ python scripts/结构体检.py 层级.json                         # 判金字�
 python scripts/巡检.py <项目根> --risk b2b                   # 外环：四层证据 + S(t) 逐项趋势 + 五问 -> .csiv/周报.md（自动读 .csiv/layers.json）
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
 python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 落 L1/L2/L3 + .csiv/layers.json 骨架（空槽位为 null）
+python scripts/补字段.py <项目根>                             # 历史台账缺 found_at/closed_at？列出缺口；--template 出待填表，--apply 回填
 bash scripts/gate.sh M <项目根>                              # 有 gate_mode 时自动过 度量门.py
 ```
 
