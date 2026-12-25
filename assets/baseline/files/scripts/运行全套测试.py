@@ -2142,6 +2142,67 @@ def test_failure_modes():
         expected='exit 2 / unknown=6 / clear=0', actual=f"exit={r4['exit_code']} unknown={out4['counts']['unknown']}")
 
 
+def test_density_and_mttr():
+    """DER-008..011：d 与 τ 只能从真实台账 + 真实代码行/关闭时间推。
+
+    d 的分母是代码行，最容易「估一个」；τ 更容易——「大概两三天吧」。两条都钉死：
+    d 必须来自 git ls-files 的实际行数且排除测试文件、窗口短要标不可比；
+    τ 必须同时有 at 与 closed_at，缺关闭时间就报不可测。
+    """
+    me = _load_script('度量.py')
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        (p / 'src').mkdir()
+        (p / 'test').mkdir()
+        (p / 'src' / 'a.mbt').write_text("x\n" * 1000, encoding='utf-8', newline='\n')
+        (p / 'test' / 'a_test.mbt').write_text("y\n" * 500, encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "severity": "major", "at": "2026-12-15T00:00:00Z"},
+            {"id": "B", "severity": "minor", "at": "2026-12-20T00:00:00Z"},
+            {"id": "C", "severity": "major", "at": "2026-12-24T00:00:00Z"}]})
+        subprocess.run(['git', 'init', '-q', str(p)], capture_output=True)
+        subprocess.run(['git', '-C', str(p), 'add', '-A'], capture_output=True)
+        got = me.derive_defect_density(p)
+        got_floor = me.derive_defect_density(p, None, 'major')
+    rec('DER-008', '度量', 'd = 台账缺陷数 ÷ 源码千行（测试文件不计入分母，窗口 9 天可比）',
+        got.get('d') == 3.0 and got.get('sourceLines') == 1000 and got.get('allLines') == 1500
+        and got.get('comparable') is True and got_floor.get('d') == 2.0,
+        {k: got.get(k) for k in ('d', 'issues', 'sourceLines', 'allLines', 'windowDays', 'comparable')},
+        expected='d=3.0（3/1.0 KLOC）；major 起算 d=2.0', actual=str(got.get('d')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        (p / '.csiv' / 'issues.json').write_text('{"issues": []}', encoding='utf-8', newline='\n')
+        empty = me.derive_defect_density(p)
+    rec('DER-009', '度量', '台账为空时 d 报不可测，并写明「未记录不等于零缺陷」',
+        empty.get('d') is None and '零缺陷' in (empty.get('note') or ''),
+        {'d': empty.get('d'), 'note': empty.get('note')},
+        expected='d=None / 提示未记录≠零缺陷', actual=str(empty.get('d')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "severity": "major", "status": "closed", "at": "2026-12-20T00:00:00Z"}]})
+        no_close = me.derive_mttr(p)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "severity": "major", "status": "closed",
+             "at": "2026-12-20T00:00:00Z", "closed_at": "2026-12-21T12:00:00Z"},
+            {"id": "B", "severity": "major", "status": "closed",
+             "at": "2026-12-20T00:00:00Z", "closed_at": "2026-12-20T12:00:00Z"},
+            {"id": "C", "severity": "minor", "status": "closed",
+             "at": "2026-12-20T00:00:00Z", "closed_at": "2026-12-25T00:00:00Z"}]})
+        with_close = me.derive_mttr(p)
+    rec('DER-010', '度量', '缺 closed_at 时 τ 不可测并给补法；有 closed_at 时按 major 及以上取均值',
+        no_close.get('tau') is None and 'closed_at' in (no_close.get('note') or '')
+        and with_close.get('tau') == 24.0 and with_close.get('samples') == 2,
+        {'no_close': no_close, 'with_close': with_close},
+        expected='无关闭时间→None；有则 τ=24.0（(36+12)/2 小时，minor 不计）',
+        actual=str(with_close.get('tau')))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2169,6 +2230,7 @@ def main():
     test_escape_rate()
     test_change_coverage()
     test_failure_modes()
+    test_density_and_mttr()
     test_license_terms()
     test_line_endings()
     test_retro_close()

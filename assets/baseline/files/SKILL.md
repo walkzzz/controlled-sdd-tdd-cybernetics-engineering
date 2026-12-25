@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.13.0
+  version: 1.14.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.13.0
+version: 1.14.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -232,6 +232,8 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 **逃逸率 e 的采集口径**：`e` 只认「上线后发现 ÷ 总数」。记录问题时用 `CSIV_FOUND_AT=post-release` 标注上线后发现（默认 `pre-release`），再用 `python3 scripts/度量.py <项目根> --input 观测.json --derive-e` 推。**不许拿台账的 `stage` 顶替**——`INIT / VERIFY / RELEASE / RETRO` 是流程阶段，不是发现阶段，混用会凭空造出一个漂亮的逃逸率；没有标注就报「不可测」。
 
 **变更覆盖率 cΔ 的采集口径**：`cΔ` 只认「覆盖的变更语句 ÷ 变更语句」。先出覆盖率报告（Python：`coverage json -o .csiv/coverage.json`；MoonBit：`moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml`；Java/JS 的 cobertura 报告直接可用），再 `python3 scripts/度量.py <项目根> --input 观测.json --derive-c`：脚本自己跑 `git diff -U0`（或用 `--diff` 指定 diff、`--diff-base main..HEAD` 指定区间），只取新增行 ∩ 报告里的语句行。报告里没有的变更文件计入 `unmeasuredLines`，**不当未覆盖**；变更行全是注释时空行/注释不进语句集，分母为 0 就报「无可判定变更语句」，**不许算成 1.0**。Windows 上报告写反斜杠、git 写斜杠，脚本会归一路径（不归一就会出现「一条都对不上」的假阴性）。
+
+**缺陷密度 d 与 MTTR τ 的采集口径**：`d` 只认「台账缺陷数 ÷ 源码千行」——`python3 scripts/度量.py <项目根> --input 观测.json --derive-d [--window-days 30] [--min-severity major]`，分母来自 `git ls-files` 的实际行数、默认排除测试文件（另报 `allLines` 供对照），窗口短于 7 天照实数返回但标 `comparable=false`（口径不可比，不是数据缺失）。`τ` 只认「`at` → `closed_at`」，`--derive-tau` 在没有关闭时间时直接报不可测并给补法，**不许拿「大概两三天」或均值顶替**。两者都要能说清分子分母，否则又是可以随便调的数字。
 
 **三个骨架项**：`p`、`cΔ`、`e` 任一缺失（且无 `carriedFrom`）时 `H=null` 并退出 3，**不许拿其余项重新归一化**——三项合计权重 0.65，摊掉权重等于让「没测」比「测了不好」得分更高。想快速看数就先补这三项，`d/τ/tfb/f` 缺项可以按历史沿用并标 `carried`。
 

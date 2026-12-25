@@ -746,6 +746,8 @@ xychart-beta
 | e 逃逸率 | `记录问题.py` 写 `found_at` + `度量.py --derive-e` | 上线后发现 ÷ 已标注总数 | 无 `found_at` → `e=None`；**不许拿 `stage` 顶替** |
 | cΔ 变更覆盖率 | `coverage json`（Python）或 cobertura XML（MoonBit/Java/JS） + `度量.py --derive-c` | 覆盖的变更**语句** ÷ 变更语句 | 无报告 → `c=None`；未度量文件计入 `unmeasuredLines`，不当未覆盖 |
 | f Flaky 率 | CI 重跑记录 | 重跑结果不一致 ÷ 总执行 | 无重跑 → `f=None` |
+| d 缺陷密度 | 台账条数 ÷ `git ls-files` 源码千行（`--derive-d`） | 分子可限 `--min-severity`，分母默认排除测试文件 | 无台账/无 git → `d=None`；窗口 < 7 天标 `comparable=false` |
+| τ MTTR | 台账 `at` → `closed_at`（`--derive-tau`） | 该严重度以上的已关闭条目均值 | 缺 `closed_at` → `τ=None`，不许取中位数或估「两三天」 |
 
 **骨架项（skeleton）**：`p`、`cΔ`、`e` 任一缺失（且无 `carriedFrom` 历史值）时 `H=null`，**不许按剩余项重新归一化**。
 理由：三项权重合计 0.65，且分别代表「有没有通过」「改动有没有被验证」「验证有没有漏到线上」；

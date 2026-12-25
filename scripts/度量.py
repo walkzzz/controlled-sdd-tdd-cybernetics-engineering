@@ -220,6 +220,25 @@ def derive_escape_rate(project: Path) -> Dict[str, Any]:
                     "%d 条未标 found_at，暂未计入分母" % (len(rows) - len(tagged))}
 
 
+def _git_exe() -> Optional[str]:
+    """找到 git：先 PATH，再找 Windows 的默认安装位置。
+
+    subprocess 不继承「刚才在 shell 里临时加的 PATH」——脚本被别的东西调用时（CI、其它脚本、
+    双击运行）常常找不到 git，于是 diff 与代码行数双双失败，最后表现为「cΔ/d 不可测」。
+    这类失败最容易被误读成「项目没数据」，所以必须自己找一遍。
+    """
+    import shutil
+    found = shutil.which("git")
+    if found:
+        return found
+    for cand in (r"C:\Program Files\Git\cmd\git.exe",
+                 r"C:\Program Files (x86)\Git\cmd\git.exe",
+                 "/usr/bin/git", "/usr/local/bin/git", "/opt/homebrew/bin/git"):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
 COVERAGE_CANDIDATES = (".csiv/coverage.json", "coverage.json",
                        "coverage/coverage.json", "htmlcov/coverage.json",
                        ".csiv/coverage.xml", "coverage.xml", "cobertura.xml",
@@ -405,7 +424,11 @@ def derive_change_coverage(project: Path, coverage_path: Optional[str] = None,
     else:
         import subprocess
         base = diff_base or "HEAD"   # 支持 "HEAD"（工作区未提交）与 "A..B"（区间）
-        cmd = ["git", "-c", "core.quotepath=false", "-C", str(project),
+        git = _git_exe()
+        if not git:
+            return {"c": None, "coverageSource": str(cov),
+                    "note": "找不到 git 可执行文件：diff 不可得，cΔ 不可测"}
+        cmd = [git, "-c", "core.quotepath=false", "-C", str(project),
                "diff", "--unified=0", "--no-color", base]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=60)
@@ -458,6 +481,159 @@ def derive_change_coverage(project: Path, coverage_path: Optional[str] = None,
             "changedLines": sum(len(v) for v in changed.values()),
             "measurableLines": measurable, "coveredLines": covered,
             "unmeasuredLines": unmeasured, "files": files, "note": note}
+
+
+CODE_EXTS = (".mbt", ".py", ".js", ".mjs", ".ts", ".tsx", ".c", ".h", ".cc", ".cpp",
+             ".rs", ".go", ".java", ".kt", ".swift", ".hs", ".sh", ".rb", ".php", ".scala")
+TEST_MARKS = ("test", "tests", "spec", "specs", "__tests__", "_test.", "_wbtest.", ".test.")
+
+
+def _is_test_path(rel: str) -> bool:
+    low = rel.lower()
+    return any(m in low for m in TEST_MARKS)
+
+
+def derive_defect_density(project: Path, window_days: Optional[int] = None,
+                          min_severity: Optional[str] = None) -> Dict[str, Any]:
+    """推缺陷密度 d（每千行代码的缺陷数）：分子来自台账，分母来自 git 里的真实代码行。
+
+    两处口径必须写明，否则 d 可以随便被调成任何数：
+    - **分子**：台账条目（可只数 `major` 以上），按 `at` 落在窗口内计数；
+    - **分母**：`git ls-files` 里按扩展名筛出的源码行，默认**不含**测试文件（另有 allLines 供对照）。
+    窗口短于 7 天时照实数返回但标 `comparable=false`：一天 38 个缺陷的密度无法和「每千行每季度」
+    这种口径直接比，这属于口径不可比，不属于数据缺失。
+    """
+    ledger = project / ".csiv" / "issues.json"
+    rows: List[Dict[str, Any]] = []
+    if ledger.exists():
+        try:
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+            rows = [i for i in ((data.get("issues") if isinstance(data, dict) else data) or [])
+                    if isinstance(i, dict)]
+        except (OSError, ValueError):
+            return {"d": None, "note": "issues.json 不可解析"}
+    else:
+        jl = project / ".csiv" / "issues.jsonl"
+        if not jl.exists():
+            return {"d": None, "note": "没有 .csiv/issues.json / issues.jsonl：缺陷数无从统计"}
+        try:
+            rows = [json.loads(x) for x in jl.read_text(encoding="utf-8").splitlines() if x.strip()]
+        except (OSError, ValueError):
+            return {"d": None, "note": "issues.jsonl 不可解析"}
+    if not rows:
+        return {"d": None, "note": "台账为空：没有缺陷可数，d 不可测（未记录不等于零缺陷）"}
+
+    severities = ("blocker", "critical", "major", "minor", "trivial")
+    if min_severity and min_severity not in severities:
+        return {"d": None, "note": "min_severity 只能是 %s" % "/".join(severities)}
+    floor = severities.index(min_severity) if min_severity else None
+    window = [r for r in rows
+              if not floor or (str(r.get("severity") or "").lower() in severities
+                               and severities.index(str(r.get("severity")).lower()) <= floor)]
+    stamps = sorted(str(r.get("at")) for r in window if r.get("at"))
+    if not stamps:
+        return {"d": None, "note": "台账条目没有 at 时间戳：无法确定统计窗口"}
+
+    import datetime as _dt
+    def _parse(s: str) -> Optional[_dt.datetime]:
+        try:
+            return _dt.datetime.strptime(s.replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S%z")
+        except ValueError:
+            return None
+
+    span_start = _parse(stamps[0])
+    span_end = _parse(stamps[-1])
+    if window_days and span_end:
+        cut = span_end - _dt.timedelta(days=window_days)
+        window = [r for r in window
+                  if (_parse(str(r.get("at"))) or cut) >= cut]
+        span_start = cut
+    days = 0.0
+    if span_start and span_end:
+        days = max(0.0, (span_end - span_start).total_seconds() / 86400.0)
+
+    import subprocess
+    git = _git_exe()
+    if not git:
+        return {"d": None, "note": "找不到 git 可执行文件：数不了代码行，d 不可测"}
+    try:
+        proc = subprocess.run([git, "-c", "core.quotepath=false", "-C", str(project),
+                               "ls-files"], capture_output=True, text=True,
+                              encoding="utf-8", timeout=60)
+    except (OSError, ValueError) as exc:
+        return {"d": None, "note": "数代码行失败（git ls-files）: %s" % exc}
+    if proc.returncode != 0:
+        return {"d": None, "note": "git ls-files 失败：d 的分母不可得，不许估一个行数"}
+    src_lines = all_lines = 0
+    files = 0
+    for rel in (proc.stdout or "").splitlines():
+        if not rel.lower().endswith(CODE_EXTS):
+            continue
+        fp = project / rel
+        try:
+            n = fp.read_text(encoding="utf-8", errors="replace").count("\n")
+        except OSError:
+            continue
+        files += 1
+        all_lines += n
+        if not _is_test_path(rel):
+            src_lines += n
+    if src_lines <= 0:
+        return {"d": None, "note": "没有可数的源码行（扩展名 %s 一个都没匹配上）" % " ".join(CODE_EXTS[:6])}
+
+    d = len(window) / (src_lines / 1000.0)
+    note = "分子=台账 %d 条（%s），分母=%d 行源码（%d 个文件，不含测试）；台账跨度 %.1f 天" % (
+        len(window), ("severity ≥ %s" % min_severity) if floor is not None else "全部严重度",
+        src_lines, files, days)
+    comparable = days >= 7.0
+    if not comparable:
+        note += "；窗口短于 7 天，d 只作趋势参考，不与阈值直接比（口径不可比，不是数据缺失）"
+    return {"d": round(d, 2), "issues": len(window), "sourceLines": src_lines,
+            "allLines": all_lines, "sourceFiles": files, "windowDays": round(days, 1),
+            "comparable": comparable, "note": note}
+
+
+def derive_mttr(project: Path, min_severity: str = "major") -> Dict[str, Any]:
+    """推 MTTR τ：必须同时有「记录时间」与「关闭时间」，只有其一就是不可测。
+
+    τ 是最容易被拍脑袋填的量（「大概两三天吧」）。没有 `closed_at` 时不估算、不取中位数，
+    直接报不可测并给出补法——否则 H 里会混进一个凭感觉的数，而且没人看得出它是感觉。
+    """
+    ledger = project / ".csiv" / "issues.json"
+    if not ledger.exists():
+        return {"tau": None, "note": "没有 .csiv/issues.json：无法统计修复时长"}
+    try:
+        data = json.loads(ledger.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"tau": None, "note": "issues.json 不可解析"}
+    rows = [i for i in ((data.get("issues") if isinstance(data, dict) else data) or [])
+            if isinstance(i, dict)]
+    severities = ("blocker", "critical", "major", "minor", "trivial")
+    floor = severities.index(min_severity) if min_severity in severities else 2
+
+    import datetime as _dt
+    def _parse(s: Any) -> Optional[_dt.datetime]:
+        try:
+            return _dt.datetime.strptime(str(s).replace("Z", "+0000"), "%Y-%m-%dT%H:%M:%S%z")
+        except (TypeError, ValueError):
+            return None
+
+    pairs: List[float] = []
+    for r in rows:
+        sev = str(r.get("severity") or "").lower()
+        if sev in severities and severities.index(sev) > floor:
+            continue
+        a = _parse(r.get("at"))
+        b = _parse(r.get("closed_at") or r.get("resolved_at") or r.get("fixed_at"))
+        if a and b and b >= a:
+            pairs.append((b - a).total_seconds() / 3600.0)
+    if not pairs:
+        closed = [r for r in rows if str(r.get("status")) == "closed"]
+        return {"tau": None, "closedWithoutTime": len(closed),
+                "note": "台账缺 closed_at/resolved_at（现有字段只有记录时间 at）：τ 不可测；"
+                        "补法：关闭问题时写入 closed_at，脚本即可自动算 MTTR"}
+    return {"tau": round(sum(pairs) / len(pairs), 2), "samples": len(pairs),
+            "note": "按 severity ≥ %s 的 %d 条已关闭条目取均值" % (min_severity, len(pairs))}
 
 
 def threshold_gaps(m: Dict[str, Any], risk: str) -> List[Dict[str, Any]]:
@@ -572,6 +748,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--coverage", help="覆盖率报告路径（默认找 .csiv/coverage.json 等）")
     ap.add_argument("--diff", help="diff 文件路径（默认 .csiv/changes.diff，或 git diff）")
     ap.add_argument("--diff-base", help="git diff 基线，如 HEAD（工作区）或 main..HEAD（区间）")
+    ap.add_argument("--derive-d", action="store_true",
+                    help="d 从台账缺陷数 ÷ git 源码千行推（台账缺失或有窗口不可比时如实标注）")
+    ap.add_argument("--derive-tau", action="store_true",
+                    help="τ 从台账 at 与 closed_at 推（缺关闭时间则报不可测，不估中位数）")
+    ap.add_argument("--window-days", type=int, help="d 的统计窗口（天），默认用台账全期")
+    ap.add_argument("--min-severity", choices=("blocker", "critical", "major", "minor", "trivial"),
+                    help="d/τ 只统计该严重度及以上")
     args = ap.parse_args(argv)
 
     project = Path(args.project).resolve()
@@ -608,6 +791,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             break
     escape: Dict[str, Any] = {}
     change: Dict[str, Any] = {}
+    density: Dict[str, Any] = {}
+    mttr: Dict[str, Any] = {}
     if args.derive_e and pick(raw, "e") is None:
         escape = derive_escape_rate(project)
         if escape.get("e") is not None:
@@ -616,6 +801,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         change = derive_change_coverage(project, args.coverage, args.diff, args.diff_base)
         if change.get("c") is not None:
             raw = dict(raw, c=change["c"])
+    if args.derive_d and pick(raw, "d") is None:
+        density = derive_defect_density(project, args.window_days, args.min_severity)
+        if density.get("d") is not None:
+            raw = dict(raw, d=density["d"])
+    if args.derive_tau and pick(raw, "tau") is None:
+        mttr = derive_mttr(project, args.min_severity or "major")
+        if mttr.get("tau") is not None:
+            raw = dict(raw, tau=mttr["tau"])
     m = compute(raw, last)
     result: Dict[str, Any] = {"status": m["status"], "risk": args.risk,
                               "thresholds": THRESHOLDS[args.risk], "measured_at": utcnow(),
@@ -639,6 +832,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             # 推不出来就要说清楚为什么，否则下一个人只会看到「H 是 null」而不知道卡在哪。
             result["hint"] = ((result.get("hint") or "") +
                               " cΔ 不可测：" + str(change.get("note") or "")).strip()
+    if density:
+        result["defectDensityDerivation"] = density
+        if density.get("d") is None:
+            result["hint"] = ((result.get("hint") or "") +
+                              " d 不可测：" + str(density.get("note") or "")).strip()
+    if mttr:
+        result["mttrDerivation"] = mttr
+        if mttr.get("tau") is None:
+            result["hint"] = ((result.get("hint") or "") +
+                              " τ 不可测：" + str(mttr.get("note") or "")).strip()
 
     if args.write and m["status"] == "ok":
         entry = {"at": result["measured_at"], "week": args.week, "risk": args.risk,
