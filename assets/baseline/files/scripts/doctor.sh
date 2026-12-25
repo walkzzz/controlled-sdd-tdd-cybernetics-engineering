@@ -12,7 +12,7 @@ ROOT="${ARGS[0]:-.}"
 SD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SKILL_ROOT="$(cd "$SD/.." && pwd)"
 cd "$ROOT" 2>/dev/null || { echo "DOCTOR FAIL: 无法进入项目根目录 $ROOT"; exit 2; }
-echo "== CSIV doctor v1.4 skill=$SKILL_ROOT root=$(pwd) =="
+echo "== CSIV doctor v1.20 skill=$SKILL_ROOT root=$(pwd) =="
 fail=0
 PY=python3; command -v python3 >/dev/null 2>&1 || PY=python
 json_ok(){ "$PY" -c "import json,sys;json.load(open(sys.argv[1]))" "$1" 2>/dev/null; }

@@ -44,6 +44,69 @@ def asseted(resolution: str) -> bool:
     return bool(re.search(r"用例|回归|规则|门禁|阈值|检查器", resolution or ""))
 
 
+def _ledger_json(proj):
+    """读另一个台账 .csiv/issues.json —— 它是 度量.py 统计 e/τ/d 的来源。
+
+    两个台账并存是现实（`记录问题.py` 往 jsonl 追加，项目侧另有 json），
+    所以关闭动作之前必须先看清：要关的 id 到底在哪个文件里，两边是否已经漂移。
+    """
+    p = proj / ".csiv" / "issues.json"
+    if not p.exists():
+        return p, None
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return p, None
+    if isinstance(doc, dict):
+        return p, [i for i in (doc.get("issues") or []) if isinstance(i, dict)]
+    return p, [i for i in doc if isinstance(i, dict)] if isinstance(doc, list) else None
+
+
+def triage(proj):
+    """只读三档：可关（处置已含沉淀）/ 待补沉淀 / 待判（连处置都没写）。
+
+    不做的事：不写盘、不猜哪条已修、不把「open 很久了」当已修证据。
+    """
+    jp, rows = _ledger_json(proj)
+    jl = proj / ".csiv" / "issues.jsonl"
+    jsonl_ids = []
+    if jl.exists():
+        retro = _load_retro()
+        for line in jl.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                jsonl_ids.append(retro.norm(json.loads(s), "issues.jsonl")["id"])
+            except Exception:
+                continue
+    if rows is None:
+        return {"status": "no-ledger", "jsonPath": str(jp), "jsonlCount": len(set(jsonl_ids)),
+                "note": "没有可解析的 .csiv/issues.json（度量侧的台账）；jsonl 存在也不足以判"}
+
+    open_rows = [r for r in rows if str(r.get("status")).lower() != "closed"]
+    closable, needs_asset, undecided = [], [], []
+    for r in open_rows:
+        res = str(r.get("resolution") or "").strip()
+        item = {"id": r.get("id"), "severity": r.get("severity"),
+                "summary": str(r.get("summary") or "")[:60]}
+        if res and asseted(res):
+            closable.append(dict(item, resolution=res[:80]))
+        elif res:
+            needs_asset.append(dict(item, resolution=res[:80]))
+        else:
+            undecided.append(item)
+    jset = set(jsonl_ids)
+    rset = {str(r.get("id")) for r in rows}
+    return {"status": "ok", "jsonPath": str(jp), "jsonCount": len(rows),
+            "jsonlCount": len(jset), "open": len(open_rows),
+            "closable": closable, "needsAsset": needs_asset, "undecided": undecided,
+            "onlyInJson": sorted(rset - jset), "onlyInJsonl": sorted(jset - rset),
+            "note": "只读：本报告不写任何文件；关闭动作目前作用于 issues.jsonl，度量统计读 issues.json",
+            "nextStep": "可关的那批：关闭问题.py <项目根> <ID...> --resolution \"...\"；"
+                        "待补沉淀的补一句用例/规则/门禁；待判的逐条判断是否已修"}
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("project")
@@ -53,7 +116,14 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--strict", action="store_true",
                     help="处置说明未沉淀为用例/规则时拒绝关闭（定律 7）")
+    ap.add_argument("--triage", action="store_true",
+                    help="只读：把未关闭项分成「可关 / 待补沉淀 / 待判」三档，不写盘")
     a = ap.parse_args()
+    if a.triage:
+        proj = Path(a.project).resolve()
+        t = triage(proj)
+        print(json.dumps(t, ensure_ascii=False, indent=2))
+        return 0 if t.get("status") == "ok" else 2
     if not a.ids and not a.match:
         print("用法: 关闭问题.py <项目根> <ID...> | --match 关键词 [--resolution 说明]", file=sys.stderr)
         return 2
@@ -120,6 +190,28 @@ def main():
     # newline="\n"：Windows 上 write_text 默认按 os.linesep 翻译，会把整本台账从 LF 改成 CRLF，
     # 于是「关一条问题」的 diff 变成「全文件重写」（S112 实测 158 行全部变更）。
     jl.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8", newline="\n")
+    # 双台账同步：度量.py 的 e/τ/d 读的是 issues.json，只改 jsonl 会让「关闭」
+    # 对 H 毫无影响——τ 永远算不出来，闭环增值率也永远是 0。这不是两个工具的问题，
+    # 是同一个事实被记在两个地方。关的时候两边一起关。
+    jp, jrows = _ledger_json(proj)
+    synced = []
+    if jrows:
+        targets = set(hits) | set(wanted)
+        for r in jrows:
+            if str(r.get("id")) in targets and str(r.get("status", "")).lower() != "closed":
+                r["status"] = "closed"
+                r["resolution"] = a.resolution or r.get("resolution") or "（已修复，未写处置）"
+                r["closed_at"] = utc()
+                synced.append(str(r.get("id")))
+        if synced:
+            doc = json.loads(jp.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                doc["issues"] = jrows
+            else:
+                doc = jrows
+            jp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8", newline="\n")
+    print(json.dumps({"syncedToJson": synced}, ensure_ascii=False))
     return 0 if freshly else 3
 
 

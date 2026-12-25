@@ -2491,6 +2491,63 @@ def test_theory_coverage():
         expected='audit-fail / failed 含 AUD-7', actual=str(o3.get('status')))
 
 
+def test_close_bridge():
+    """CLO-005..006：三档只读分诊 + 关闭后 τ 必须真的算得出来。
+
+    CLO-006 防的是「关闭了但没人知道」：度量读 issues.json，关闭动 issues.jsonl，
+    两边不通时 τ 永远是 null，而报告只会说「缺 closed_at」——像一个数据问题，
+    其实是接线问题。
+    """
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A-1", "at": "2026-12-01T09:00:00+08:00", "status": "open", "severity": "major",
+             "resolution": "已加回归用例并补门禁"},
+            {"id": "A-2", "at": "2026-12-02T09:00:00+08:00", "status": "open", "severity": "minor",
+             "resolution": "换了个写法"},
+            {"id": "A-3", "at": "2026-12-03T09:00:00+08:00", "status": "open", "severity": "major"},
+            {"id": "A-4", "at": "2026-12-04T09:00:00+08:00", "status": "closed", "severity": "minor"}]})
+        (p / '.csiv' / 'issues.jsonl').write_text(
+            json.dumps({"id": "only-jsonl", "summary": "只在 jsonl 里", "status": "open"},
+                       ensure_ascii=False) + '\n', encoding='utf-8', newline='\n')
+        before = (p / '.csiv' / 'issues.json').read_bytes()
+        r = run(f'{PY} {q(SKILL/"scripts"/"关闭问题.py")} {q(p)} --triage')
+        t = json.loads(r['stdout'])
+        unchanged = (p / '.csiv' / 'issues.json').read_bytes() == before
+    rec('CLO-005', '复盘', '三档分诊：可关/待补沉淀/待判各就位，且只读不写盘',
+        r['exit_code'] == 0 and [i['id'] for i in t['closable']] == ['A-1']
+        and [i['id'] for i in t['needsAsset']] == ['A-2']
+        and [i['id'] for i in t['undecided']] == ['A-3']
+        and t['onlyInJsonl'] == ['only-jsonl'] and unchanged,
+        {'closable': [i['id'] for i in t['closable']], 'needsAsset': [i['id'] for i in t['needsAsset']],
+         'undecided': [i['id'] for i in t['undecided']], 'onlyInJsonl': t['onlyInJsonl'],
+         'unchanged': unchanged},
+        expected='A-1 可关 / A-2 待补沉淀 / A-3 待判；不写盘', actual=str(t.get('closable')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        row = {"id": "Z-1", "summary": "样例", "at": "2026-12-24T00:00:00Z",
+               "status": "open", "severity": "major", "stage": "VERIFY"}
+        _wj(p / '.csiv' / 'issues.json', {"issues": [dict(row)]})
+        (p / '.csiv' / 'issues.jsonl').write_text(json.dumps(row, ensure_ascii=False) + '\n',
+                                                  encoding='utf-8', newline='\n')
+        cl = SKILL / 'scripts' / '关闭问题.py'
+        rc = run(f'{PY} {q(cl)} {q(p)} Z-1 --resolution "已加回归用例"')
+        jrow = json.loads((p / '.csiv' / 'issues.json').read_text(encoding='utf-8'))['issues'][0]
+        lrow = json.loads((p / '.csiv' / 'issues.jsonl').read_text(encoding='utf-8').splitlines()[0])
+        me = _load_script('度量.py')
+        tau = me.derive_mttr(p)
+    rec('CLO-006', '复盘', '关闭同时写两个台账，τ 由此可算（否则永远「缺 closed_at」）',
+        rc['exit_code'] == 0 and jrow['status'] == 'closed' and jrow.get('closed_at')
+        and lrow['status'] == 'closed'
+        and tau.get('tau') is not None,
+        {'jsonStatus': jrow.get('status'), 'jsonlStatus': lrow.get('status'),
+         'tau': tau.get('tau'), 'samples': tau.get('samples')},
+        expected='两边 closed + τ 有值', actual=str(tau.get('tau')))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2524,6 +2581,7 @@ def main():
     test_layer_bridge_gaps()
     test_backfill_fields()
     test_theory_coverage()
+    test_close_bridge()
     test_license_terms()
     test_line_endings()
     test_retro_close()

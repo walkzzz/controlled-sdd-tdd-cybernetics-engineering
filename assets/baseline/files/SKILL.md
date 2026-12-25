@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.20.0
+  version: 1.21.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.20.0
+version: 1.21.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -91,7 +91,8 @@ doctor 校验：python3/bash 可用、Skill 脚本与模板齐全、`state.json`
    问题修好即刻关闭：
    `python3 scripts/关闭问题.py <项目根> <ID...> --resolution "怎么修的 + 哪条用例钉住"`
    （也可 `--match 关键词`；ID 直接抄复盘报告；`--dry-run` 先看命中）。
-   退出码：0=已关闭，3=重复关闭（幂等），2=参数错误或无匹配。
+   退出码：0=已关闭，3=重复关闭（幂等），2=参数错误或无匹配。**关闭会同时写 `.csiv/issues.json`**（度量统计读它）：只改 jsonl 的话，`τ` 永远说「缺 closed_at」、闭环增值率永远 0——看着像数据问题，其实是接线问题。
+   关闭前先看分诊：`python3 scripts/关闭问题.py <项目根> --triage`（**只读**）把未关闭项分成三档——可关（处置已含用例/规则/门禁/阈值）、待补沉淀（有处置但没落资产）、待判（连处置都没写），并列出两个台账之间只存在于一边的 id。它不写盘、不猜哪条已修。
 7. **禁止「重复项」**：复核复盘输出时，`closed` 增加而 `total` 不变，才证明关闭生效；若 `closed` 一直是 0，
    先怀疑关闭入口缺失，而不是「问题真的都没修」。
 

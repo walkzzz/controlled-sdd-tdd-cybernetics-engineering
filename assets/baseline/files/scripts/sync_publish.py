@@ -608,8 +608,14 @@ def suite_check(skill_root: Path) -> Tuple[bool, str]:
     return False, "回归门禁失败: " + last
 
 
-def bump_version(skill_root: Path, old: Tuple[int, int, int], kind: str) -> Tuple[int, int, int]:
-    """【中】按 patch/minor/major 递增版本号并同步 SKILL.md/_meta.json/doctor/套件。"""
+def bump_version(skill_root: Path, old: Tuple[int, int, int], kind: str,
+                 apply: bool = True) -> Tuple[int, int, int]:
+    """【中】按 patch/minor/major 递增版本号并同步 SKILL.md/_meta.json/doctor/套件。
+
+    `apply=False` 只算出新号、不落盘：`--dry-run` 的意义是「让我先看看会发生什么」，
+    而 v1.19.0 之前它照样改写 SKILL.md/_meta.json/doctor.sh/运行全套测试.py 四处——
+    看清代价的动作本身就产生了代价。
+    """
     major, minor, patch = old
     if kind == "patch":
         new = (major, minor, patch + 1)
@@ -619,6 +625,8 @@ def bump_version(skill_root: Path, old: Tuple[int, int, int], kind: str) -> Tupl
         new = (major + 1, 0, 0)
     else:
         raise ValueError("unknown bump kind: %s" % kind)
+    if not apply:
+        return new
     old_s, new_s = ver_str(old), ver_str(new)
     short_new = "%d.%d" % (major, minor) if kind == "patch" else "%d.%d" % new[:2]
 
@@ -644,6 +652,23 @@ def bump_version(skill_root: Path, old: Tuple[int, int, int], kind: str) -> Tupl
     edit_bytes(skill_root / "scripts" / "运行全套测试.py", lambda b: b.replace(
         ("'skill_version': '%s'" % old_s).encode(), ("'skill_version': '%s'" % new_s).encode(), 1))
     return new
+
+
+def bump_then_publish(skill_root: Path, project_root: Path, local: Tuple[int, int, int],
+                      kind: str, dry_run: bool, skip_suite: bool) -> Dict[str, Any]:
+    """【中】同号内容已变时的唯一合法出路：先升版，再发新版。
+
+    v1.19.0 之前 `--auto-bump` 只挂在 `local <= remote` 一条分支上，而最常见的卡点恰恰是
+    `local > remote`（远端索引非单调，SKILL 0.1 第 51 条有实测记录）——那时本机回执里同一号
+    的指纹早就变了，代码直接报 `same-version-different-content`，还在 note 里建议
+    「先升版本号：--auto-bump patch」：**建议与执行断开了**，用户照着提示加上参数也没有任何效果。
+    """
+    new = bump_version(skill_root, local, kind, apply=not dry_run)
+    out = dict(do_publish(skill_root, project_root, new, dry_run, skip_suite))
+    out["local"] = ver_str(new)
+    out["bumped_from"] = ver_str(local)
+    out["auto_bump"] = kind
+    return out
 
 
 def changelog_for(skill_root: Path, version: str) -> str:
@@ -1150,10 +1175,8 @@ def main() -> int:
                                    last_published=hist[-1].get("version"),
                                    content_fingerprint=fp_now)
                     else:
-                        new = bump_version(skill_root, local, args.auto_bump)
-                        res["local"] = ver_str(new)
-                        local = new
-                        res.update(do_publish(skill_root, project_root, new, args.dry_run, args.skip_suite))
+                        res.update(bump_then_publish(skill_root, project_root, local,
+                                                     args.auto_bump, args.dry_run, args.skip_suite))
                 else:
                     res.update(action="publish", status="not-needed",
                                reason="本地版本不高于远端；需先递增 version 或使用 --auto-bump")
@@ -1163,12 +1186,16 @@ def main() -> int:
                     fp_now, nfiles, _ = content_fingerprint(skill_root)
                     same = receipt_same_content(rcpt, fp_now)
                     if same is False:
-                        res.update(action="publish", status="same-version-different-content",
-                                   version=ver_str(local), receipt=rcpt,
-                                   local_content_fingerprint=fp_now,
-                                   receipt_content_fingerprint=rcpt.get("contentFingerprint"),
-                                   note="同一版本号在远端已被不同内容占用（平台会 409 VERSION_EXISTS）；"
-                                        "不要重发，先升版本号：--auto-bump patch")
+                        if args.auto_bump != "none":
+                            res.update(bump_then_publish(skill_root, project_root, local,
+                                                         args.auto_bump, args.dry_run, args.skip_suite))
+                        else:
+                            res.update(action="publish", status="same-version-different-content",
+                                       version=ver_str(local), receipt=rcpt,
+                                       local_content_fingerprint=fp_now,
+                                       receipt_content_fingerprint=rcpt.get("contentFingerprint"),
+                                       note="同一版本号在远端已被不同内容占用（平台会 409 VERSION_EXISTS）；"
+                                            "不要重发，加 --auto-bump patch 会先升版再发这一份")
                     else:
                         res.update(action="publish", status="already-published-pending-review",
                                    version=ver_str(local), receipt=rcpt,
@@ -1193,11 +1220,15 @@ def main() -> int:
                     ok, _ = doctor_check(skill_root, project_root)
                     fp_now, _, _ = content_fingerprint(skill_root)
                     same = receipt_same_content(rcpt, fp_now)
-                    res.update(action="auto",
-                               status="same-version-different-content" if same is False
-                               else "already-published-pending-review",
-                               version=ver_str(local), receipt=rcpt,
-                               content_matches_receipt=same, doctor="pass" if ok else "fail")
+                    if same is False and args.auto_bump != "none":
+                        res.update(bump_then_publish(skill_root, project_root, local,
+                                                     args.auto_bump, args.dry_run, args.skip_suite))
+                    else:
+                        res.update(action="auto",
+                                   status="same-version-different-content" if same is False
+                                   else "already-published-pending-review",
+                                   version=ver_str(local), receipt=rcpt,
+                                   content_matches_receipt=same, doctor="pass" if ok else "fail")
                 else:
                     res.update(do_publish(skill_root, project_root, local, args.dry_run, args.skip_suite))
             else:
@@ -1209,10 +1240,14 @@ def main() -> int:
                 if receipt_matches(rcpt, local, local_meta):
                     fp_now, _, _ = content_fingerprint(skill_root)
                     same = receipt_same_content(rcpt, fp_now)
-                    res.update(action="auto",
-                               status="same-version-different-content" if same is False else "up-to-date",
-                               version=ver_str(local), receipt=rcpt,
-                               content_matches_receipt=same, doctor="pass" if ok else "fail")
+                    if same is False and args.auto_bump != "none":
+                        res.update(bump_then_publish(skill_root, project_root, local,
+                                                     args.auto_bump, args.dry_run, args.skip_suite))
+                    else:
+                        res.update(action="auto",
+                                   status="same-version-different-content" if same is False else "up-to-date",
+                                   version=ver_str(local), receipt=rcpt,
+                                   content_matches_receipt=same, doctor="pass" if ok else "fail")
                 else:
                     res.update(action="auto", status="up-to-date-unverified",
                                version=ver_str(local), doctor="pass" if ok else "fail",
