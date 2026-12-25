@@ -73,6 +73,48 @@ def outer_cadence(doc: Dict[str, Any]) -> Dict[str, Any]:
             "note": "" if med <= 14 else "外环间隔 %.1f 天，超过两周：复盘已跟不上缺陷产生速度" % med}
 
 
+SERIES = (("p", "通过率 p", "up"), ("c", "变更覆盖率 cΔ", "up"), ("d", "缺陷密度 d/千行", "down"),
+          ("e", "逃逸率 e", "down"), ("tau", "MTTR τ/小时", "down"),
+          ("tfb", "反馈时长 tfb/分钟", "down"), ("f", "Flaky 率 f", "down"))
+LAYERS_CANDIDATES = (".csiv/layers.json", ".csiv/层级统计.json", "layers.json", "层级统计.json")
+
+
+def build_trend(entries: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """按最近两个「带数值的」样本给每个分量判方向。
+
+    为什么方向要单独算：H 是加权后的一个数，它涨了不等于每个分量都在好转——
+    p 涨 0.05 可以掩盖 e 涨 0.03。周报里必须能看见「谁在拖后腿」，
+    否则所有改善都会归结为一句「H 上升了」。
+    只有 1 个样本时方向为 None（单点不可判趋势），不当成「持平」。
+    """
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, label, good in SERIES:
+        vals = [h.get(key) for h in entries if isinstance(h.get(key), (int, float))]
+        now = vals[-1] if vals else None
+        prev = vals[-2] if len(vals) > 1 else None
+        direction, better = None, None
+        if now is not None and prev is not None:
+            if now > prev:
+                direction = "up"
+            elif now < prev:
+                direction = "down"
+            else:
+                direction = "flat"
+            if direction != "flat":
+                better = (direction == "up") == (good == "up")
+        out[key] = {"label": label, "now": now, "prev": prev,
+                    "dir": direction, "better": better, "samples": len(vals)}
+    return out
+
+
+def find_layers_file(project: Path) -> Optional[Path]:
+    for rel in LAYERS_CANDIDATES:
+        p = project / rel
+        if p.exists():
+            return p
+    return None
+
+
 def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     mo, me = _load("成熟度.py"), _load("度量.py")
     mat = mo.assess(project)
@@ -91,9 +133,20 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
 
     structure: Dict[str, Any] = {"status": "unmeasured",
                                  "note": "没给 --layers 统计，形状无法判定（不猜）"}
+    layers_source = None
+    if layers_raw is None:
+        found = find_layers_file(project)
+        if found is not None:
+            try:
+                layers_raw = json.loads(found.read_text(encoding="utf-8"))
+                layers_source = str(found)
+            except (OSError, ValueError):
+                layers_raw = None
     if layers_raw:
         se = _load("结构体检.py")
         structure = se.assess(se.parse(layers_raw))
+        if layers_source:
+            structure = dict(structure, source=layers_source)
 
     th = me.THRESHOLDS[risk]
     findings: List[Dict[str, str]] = []
@@ -169,6 +222,11 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
          "a": "%d 次带 interventions 的调整" % tweaks, "auto": True},
     ]
 
+    entries = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
+    val_entries = [h for h in entries
+                   if any(h.get(k) is not None for k, _, _ in SERIES)]
+    trend = build_trend(val_entries)
+
     if latest is None:
         verdict = "insufficient-data"
     elif findings:
@@ -177,10 +235,12 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
         verdict = "ok"
     return {"project": str(project), "at": utcnow(), "risk": risk, "verdict": verdict,
             "H": (latest or {}).get("H"), "band": (latest or {}).get("band"),
-            "tfb": (latest or {}).get("tfb"), "samples": len(hist), "maturity": {"level": mat["level"], "gate_fit": mat["gate_fit"],
-                                               "gate_strength": mat["gate_strength"]},
+            "tfb": (latest or {}).get("tfb"), "samples": len(hist),
+            "maturity": {"level": mat["level"], "gate_fit": mat["gate_fit"],
+                         "gate_strength": mat["gate_strength"]},
             "gaps": mat.get("gaps") or [], "structure": structure, "loopValue": loop,
             "cadence": cad, "fiveQuestions": five, "findings": findings,
+            "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
 
 
@@ -206,8 +266,39 @@ def render(r: Dict[str, Any]) -> str:
            % (r["structure"]["shape"], r["structure"]["e2eShare"] * 100,
               r["structure"]["unitShare"] * 100,
               r["structure"].get("assertDensity"),
-              r["structure"].get("unitMinutes"))), "",
-          "## 闭环增值（定律 7）", "",
+              r["structure"].get("unitMinutes"))), ""]
+
+    # 状态向量趋势：H 涨了不等于每项都在好转，必须逐项看方向。
+    def _fmt(v, key):
+        if v is None:
+            return "—"
+        return ("%.3f" % v) if key in ("p", "c", "e", "f") else ("%.2f" % v)
+
+    if r.get("layersSource"):
+        L.insert(len(L) - 1, "（分层统计来源：%s）" % r["layersSource"])
+
+    L += ["## 状态向量 S(t) 趋势（理论 §6.1）", "",
+          "| 分量 | 本周 | 上周 | 方向 | 判读 |", "|---|---|---|---|---|"]
+    arrow = {"up": "↑", "down": "↓", "flat": "→", None: "—"}
+    for key, _label, good in SERIES:
+        it = (r.get("trend") or {}).get(key) or {}
+        now, prev, d_, better = it.get("now"), it.get("prev"), it.get("dir"), it.get("better")
+        if it.get("samples", 0) == 0:
+            judge = "不可测：无样本"
+        elif d_ is None:
+            judge = "单点不可判趋势"
+        elif d_ == "flat":
+            judge = "持平"
+        else:
+            judge = "变好" if better else "变差"
+        L.append("| %s | %s | %s | %s | %s |"
+                 % (it.get("label") or key, _fmt(now, key), _fmt(prev, key), arrow.get(d_, "—"), judge))
+    bad = [it for k, it in (r.get("trend") or {}).items() if it.get("better") is False]
+    L += ["", ("逐项看：%s 在变差（H 是加权值，单项恶化会被别的改善掩盖）。"
+               % "、".join(i["label"] for i in bad)) if bad else
+          "逐项看：无单项恶化（或样本不足，不可判）。"]
+
+    L += ["", "## 闭环增值（定律 7）", "",
           "已关闭 %d 条，沉淀 %d 条，率 = %s。%s"
           % (r["loopValue"]["closed"], r["loopValue"]["asseted"],
              "—" if r["loopValue"].get("rate") is None else "%.2f" % r["loopValue"]["rate"],

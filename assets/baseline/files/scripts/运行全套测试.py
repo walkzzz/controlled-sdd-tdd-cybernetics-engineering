@@ -2203,6 +2203,58 @@ def test_density_and_mttr():
         actual=str(with_close.get('tau')))
 
 
+def test_trend_and_autolayers():
+    """PAT-006/007 + FAI-005：趋势要逐项看，分层统计要能自动发现。
+
+    H 是加权值：p 涨 0.05 可以盖住 e 涨 0.07。周报只报 H 的涨跌，等于让最危险的分量隐身。
+    另外「每次都要手传 --layers」在实践中等于默认不查形状，所以 .csiv/layers.json 必须自动找。
+    """
+    xj = _load_script('巡检.py')
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'layers.json', {"unit": {"count": 200, "minutes": 2, "asserts": 400},
+                                          "api": {"count": 20, "minutes": 3, "asserts": 60},
+                                          "e2e": {"count": 4, "minutes": 8, "asserts": 12}})
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-18T00:00:00Z", "H": 0.2, "band": "healthy",
+             "p": 0.90, "c": 0.9, "d": 1.0, "e": 0.05, "tau": 6, "tfb": 8, "f": 0.0},
+            {"at": "2026-12-25T00:00:00Z", "H": 0.18, "band": "healthy",
+             "p": 0.95, "c": 0.9, "d": 2.0, "e": 0.12, "tau": 6, "tfb": 8, "f": 0.0}]})
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "status": "closed", "resolution": "新增回归用例", "at": "2026-12-20T00:00:00Z"}]})
+        r = xj.inspect(p, 'internal')
+        text = xj.render(r)
+    tr = r['trend']
+    rec('PAT-006', '巡检', '分层统计自动发现：没传 --layers 也判形状，并标注来源',
+        r['structure'].get('status') != 'unmeasured'
+        and str(r['structure'].get('source', '')).endswith('layers.json')
+        and '分层统计来源' in text,
+        {'status': r['structure'].get('status'), 'source': r['structure'].get('source')},
+        expected='structure 非 unmeasured 且 source 指向 .csiv/layers.json',
+        actual=str(r['structure'].get('status')))
+
+    rec('PAT-007', '巡检', 'S(t) 趋势逐项判：p↑ 记变好，e↑ 与 d↑ 记变差（H 只降 0.02 掩盖不了）',
+        tr['p']['dir'] == 'up' and tr['p']['better'] is True
+        and tr['e']['dir'] == 'up' and tr['e']['better'] is False
+        and tr['d']['dir'] == 'up' and tr['d']['better'] is False
+        and '变差' in text,
+        {'p': tr['p'], 'e': tr['e'], 'd': tr['d']},
+        expected='p 变好；e/d 变差；报表出现「变差」判读',
+        actual="p=%s e=%s" % (tr['p']['better'], tr['e']['better']))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'layers.json', {"unit": {"count": 120, "minutes": 3, "asserts": 300}})
+        r2 = run(f'{PY} {q(SKILL/"scripts"/"失效诊断.py")} {q(p)} --json')
+        out = json.loads(r2['stdout'])
+    rec('FAI-005', '失效诊断', '没传 --layers 时自动读 .csiv/layers.json，⑥ 能给出命中',
+        out['found']['⑥']['status'] == 'hit' and out.get('layersSource') == 'auto',
+        {'why6': out['found']['⑥']['why'], 'src': out.get('layersSource')},
+        expected='⑥ hit / layersSource=auto', actual=str(out['found']['⑥']['status']))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2231,6 +2283,7 @@ def main():
     test_change_coverage()
     test_failure_modes()
     test_density_and_mttr()
+    test_trend_and_autolayers()
     test_license_terms()
     test_line_endings()
     test_retro_close()

@@ -49,7 +49,7 @@ python scripts/度量.py <项目根> --input 观测.json --derive-d   # d = 台�
 python scripts/度量.py <项目根> --input 观测.json --derive-tau # τ 需 closed_at，缺则报不可测
 python scripts/成熟度.py <项目根>                            # 定级 M1-M5 并判门禁适配（定律 4）
 python scripts/结构体检.py 层级.json                         # 判金字塔形状 / 内环速度 / 断言密度（定律 2）
-python scripts/巡检.py <项目根> --risk b2b                   # 外环：汇总四层证据 + 附录 B.2 五问 -> .csiv/周报.md
+python scripts/巡检.py <项目根> --risk b2b                   # 外环：四层证据 + S(t) 逐项趋势 + 五问 -> .csiv/周报.md（自动读 .csiv/layers.json）
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
 python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 才落 L1/L2/L3
 bash scripts/gate.sh M <项目根>                              # 有 gate_mode 时自动过 度量门.py

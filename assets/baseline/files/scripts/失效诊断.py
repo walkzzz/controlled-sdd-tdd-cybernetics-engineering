@@ -77,8 +77,23 @@ def _latest(project: Path) -> Optional[Dict[str, Any]]:
     return with_h[-1] if with_h else None
 
 
+LAYERS_CANDIDATES = (".csiv/layers.json", ".csiv/层级统计.json", "layers.json", "层级统计.json")
+
+
+def find_layers(project: Path) -> Optional[Dict[str, Any]]:
+    """没给 --layers 时自动找 .csiv/layers.json（与 巡检.py 同一套候选名）。
+
+    每次让用户手传路径，实际上等于「默认不查形状」——②⑥ 就永远停在不可测。
+    """
+    for rel in LAYERS_CANDIDATES:
+        p = project / rel
+        if p.exists():
+            return _read_json(p)
+    return None
+
+
 def diagnose(project: Path, layers: Optional[Dict[str, Any]] = None,
-             risk: str = "internal") -> Dict[str, Any]:
+             risk: str = "internal", explicit_layers: bool = False) -> Dict[str, Any]:
     me = _load("度量.py")
     st = _load("结构体检.py")
     th = me.THRESHOLDS.get(risk) or me.THRESHOLDS["internal"]
@@ -206,7 +221,8 @@ def diagnose(project: Path, layers: Optional[Dict[str, Any]] = None,
             "counts": {"hit": len(hit), "clear": len(clear), "unknown": len(unknown)},
             "found": {k: dict(found[k], name=NAMES[k], treat=TREAT[k]) for k in MODES},
             "severeHit": [k for k in hit if k in SEVERE],
-            "samples": samples, "H": H, "gateMode": mode}
+            "samples": samples, "H": H, "gateMode": mode,
+            "layersSource": "auto" if (layers and not explicit_layers) else ("arg" if explicit_layers else None)}
 
 
 def render(r: Dict[str, Any]) -> str:
@@ -249,7 +265,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(json.dumps({"status": "error", "reason": "分层统计不可解析: %s" % args.layers},
                              ensure_ascii=False))
             return 2
-    r = diagnose(project, layers, args.risk)
+    else:
+        layers = find_layers(project)
+    r = diagnose(project, layers, args.risk, explicit_layers=bool(args.layers))
     if args.json:
         print(json.dumps(r, ensure_ascii=False))
     else:
