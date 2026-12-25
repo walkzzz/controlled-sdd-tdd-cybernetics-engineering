@@ -2082,6 +2082,66 @@ def test_change_coverage():
         expected='b/文.mbt', actual=unq)
 
 
+def test_failure_modes():
+    """FAI-001..004：理论 §8 六类失效模式必须各有检测通路，且缺数据时不能显示成「未命中」。
+
+    「没测」显示成「未命中」是最廉价的自欺：报告一片清白，其实什么都没看。
+    FAI-004 专门钉这一条——空项目必须得到 5 个「不可测」+ 退出 2，而不是六项全绿。
+    """
+    fd = SKILL / 'scripts' / '失效诊断.py'
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-18T00:00:00Z", "H": 0.05, "values": {"p": 0.99, "c": 0.9, "e": 0.2, "f": 0.08}},
+            {"at": "2026-12-25T00:00:00Z", "H": 0.05, "values": {"p": 0.99, "c": 0.9, "e": 0.2, "f": 0.08}}]})
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "block", "gate_hits": {"blocked": 0, "alarmed": 0}})
+        _wj(p / 'layers.json', {"unit": {"count": 120, "minutes": 3, "asserts": 300}})
+        r = run(f'{PY} {q(fd)} {q(p)} --layers {q(p/"layers.json")} --risk internal --json')
+        out = json.loads(r['stdout'])
+    rec('FAI-001', '失效诊断', '六类齐全且各自有判定：③门禁虚设与⑥局部最优同时命中，退出 3',
+        r['exit_code'] == 3 and out['found']['③']['status'] == 'hit'
+        and out['found']['⑥']['status'] == 'hit' and out['found']['④']['status'] == 'hit'
+        and out['found']['⑤']['status'] == 'hit' and sorted(out['severeHit']) == ['③', '⑥'],
+        {'exit': r['exit_code'], 'counts': out['counts'], 'severe': out['severeHit'],
+         'why6': out['found']['⑥']['why']},
+        expected='exit 3 / ③⑥命中 / severeHit=[③,⑥]', actual=f"exit={r['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / 'layers.json', {"unit": {"count": 200, "minutes": 2, "asserts": 400},
+                                "api": {"count": 40, "minutes": 5, "asserts": 120},
+                                "e2e": {"count": 5, "minutes": 10, "asserts": 20}})
+        r2 = run(f'{PY} {q(fd)} {q(p)} --layers {q(p/"layers.json")}')
+        out2 = json.loads(r2['stdout'].strip().splitlines()[-1])
+    rec('FAI-002', '失效诊断', '三层都有的金字塔项目：②⑥ 未命中；但有测无度量仍判①命中（不是健康）',
+        out2['found']['②']['status'] == 'clear' and out2['found']['⑥']['status'] == 'clear'
+        and out2['found']['①']['status'] == 'hit' and out2['verdict'] == 'hit' and r2['exit_code'] == 3,
+        {'verdict': out2['verdict'], 'counts': out2['counts'], 'why1': out2['found']['①']['why']},
+        expected='②⑥ clear / ① hit（无度量样本）/ exit 3', actual=out2['verdict'])
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-18T00:00:00Z", "H": 0.2, "values": {"p": 0.99, "c": 0.9, "e": 0.01, "f": 0.0}}]})
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "block", "gate_hits": {"blocked": 0}})
+        r3 = run(f'{PY} {q(fd)} {q(p)} --json')
+        out3 = json.loads(r3['stdout'])
+    rec('FAI-003', '失效诊断', '样本不足 2 个时门禁虚设判「不可测」，不许用 0 拦截当清白',
+        out3['found']['③']['status'] == 'unknown' and '样本' in out3['found']['③']['why'],
+        {'why3': out3['found']['③']['why'], 'verdict': out3['verdict']},
+        expected='③ unknown（样本不足）', actual=out3['found']['③']['status'])
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r4 = run(f'{PY} {q(fd)} {q(p)} --json')
+        out4 = json.loads(r4['stdout'])
+    rec('FAI-004', '失效诊断', '空项目：六项全不可测、退出 2，绝不输出「六类全绿」',
+        r4['exit_code'] == 2 and out4['verdict'] == 'insufficient-data'
+        and out4['counts']['unknown'] == 6 and out4['counts']['clear'] == 0,
+        {'exit': r4['exit_code'], 'counts': out4['counts'], 'verdict': out4['verdict']},
+        expected='exit 2 / unknown=6 / clear=0', actual=f"exit={r4['exit_code']} unknown={out4['counts']['unknown']}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2108,6 +2168,7 @@ def main():
     test_loop_dynamics()
     test_escape_rate()
     test_change_coverage()
+    test_failure_modes()
     test_license_terms()
     test_line_endings()
     test_retro_close()
