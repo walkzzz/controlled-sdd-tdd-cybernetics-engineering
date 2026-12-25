@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.29.0
+  version: 1.30.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.29.0
+version: 1.30.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -263,6 +263,14 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 六个场景就是六条可执行的期望：`CHA-001` 半截 `metrics.json` 不许被 `--write` 覆盖（退 2 + `metrics-corrupted`）；`CHA-002` 写历史必须 tmp + `os.replace` 且 `.bak` = 上一版、无 `.tmp` 残留；`CHA-003` 损坏的 `state.json` 不许让门禁凭空消失（退 3 + `corrupt-state` + `verdict=block`）；`CHA-004` `metrics.json` 损坏要标 `metricsCorrupted=true` 且说明写「损坏」而不是「先跑 `--write`」；`CHA-005` 基线某文件翻转 1 bit，`heal.sh verify` 必须非零并点名该文件（在临时副本上做，`CSIV_SKILL_ROOT` 指过去）；`CHA-006` 损坏时 `--report` 退 2，不许拿空历史编出一份看着正常的周报。本机无 `bash` 时 `CHA-005` 记 `skipped`（不算通过，也不算失败）。
 
 **这一轮实验直接改掉了三处真缺陷**（对照旧行为看差距）：`write_metrics` 原来是直接 `write_text` 覆盖，写盘中途崩溃就留半截 JSON；`load_history` 原来把「解析失败」当「没有历史」返回空 doc，于是下一次 `--write` 把 52 周历史**覆盖成 1 条**——数据丢了还一路绿灯；`度量门.py` 的 `state.json` 损坏读出 `gate_mode=""`，主流程判 `no-gate` **退出 0**，理由写「项目未接线」，闸门就此消失且把人引去接线。现在三处分别为：原子写 + `.bak`、损坏抛 `MetricsCorrupted` 并退 2、损坏判 `corrupt-state` 退 3 且 `verdict=block`（`成熟度.py` 与 `巡检.py` 也同步区分「损坏」与「没接线/没测量」）。教训一句话：**系统最脆的地方常常是自己的证据文件，不是被观测的业务**。
+
+**历史可复算（L2 的证据完整性）**：`python3 scripts/度量.py <项目根> --verify-history`。`--write` 现在会把每条测量**连同证据**一起落盘：原始七项、归一化结果、实际使用的权重、当时的 `SCALE` 与分级线。校验分三层，因为三种坏情况的处置完全不同：
+
+1. **可复算**：用条目自带 `evidence` 重算 H（容差 1e-4）。对不上 = 数与证据不符（手改或算错）→ `status=mismatch`、点名每条 `H` 与 `recomputed`、**退 3**。
+2. **无证据**：v1.29 及更早写入的条目没有 `evidence`，一律进 `unverifiable`，`status=partial`，**也退 3**——没有证据的历史只能当故事，不能当数据。
+3. **口径漂移**：用当前 `SCALE` 重新归一化 `evidence.values` 与记录值比（`caliberDrift`）；用当前 `W` 归一化后与记录权重比（`weightDrift`）。这两项是**变更提示，不是错误**：旧条目按记录权重仍能复算通过，只是跨条目比较要打标——否则「权重换了导致 H 整体抬升」会被误读成系统变好。
+
+`巡检.py` 已接入：`mismatch` 出「历史 H 与证据不符」、`partial` 出「历史不可复算」、`weightDrift` 出「权重表变更（趋势断代）」，三条都进周报「已识别的偏差」。
 
 **变更覆盖率 cΔ 的采集口径**：`cΔ` 只认「覆盖的变更语句 ÷ 变更语句」。先出覆盖率报告（Python：`coverage json -o .csiv/coverage.json`；MoonBit：`moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml`；Java/JS 的 cobertura 报告直接可用），再 `python3 scripts/度量.py <项目根> --input 观测.json --derive-c`：脚本自己跑 `git diff -U0`（或用 `--diff` 指定 diff、`--diff-base main..HEAD` 指定区间），只取新增行 ∩ 报告里的语句行。报告里没有的变更文件计入 `unmeasuredLines`，**不当未覆盖**；变更行全是注释时空行/注释不进语句集，分母为 0 就报「无可判定变更语句」，**不许算成 1.0**。Windows 上报告写反斜杠、git 写斜杠，脚本会归一路径（不归一就会出现「一条都对不上」的假阴性）。
 

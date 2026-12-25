@@ -1737,6 +1737,91 @@ def test_metrics_theory():
         actual=f"gh={gh['suspect_zombie_tests']} rate={lv['rate']}")
 
 
+def test_history_verify():
+    """VER-001..004：历史 H 必须能按「条目自带的证据」重算，且三种异常要分开报。
+
+    `metrics.json` 里的 H 就是个数字：它可能被手改、被脚本 bug 改，也可能因为 `W`/`SCALE`
+    换过而**新旧口径混在一张表里**。三种情况的处置完全不同，混成一句「历史不可信」等于
+    什么都没说：
+      - 数与证据不符 → 篡改或算错，必须红（VER-002）；
+      - 根本没有 evidence → 只能当故事，**不许算通过**（VER-003）；
+      - 权重表改过 → 趋势断代，要说明但不是错误（VER-004）。
+    """
+    me = _load_script('度量.py')
+    obs = {"p": 0.95, "c": 0.85, "d": 0.04, "e": 0.01, "tau": 5.0, "tfb": 3.0, "f": 0.0}
+
+    def _write(proj, week):
+        p = proj / 'obs.json'
+        p.write_text(json.dumps(obs), encoding='utf-8')
+        return run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(proj)} '
+                   f'--input {q(p)} --write --week {week}') if week else \
+            run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(proj)} --input {q(p)} --write')
+
+    with tempfile.TemporaryDirectory() as d:
+        proj = Path(d)
+        _wj(proj / '.csiv' / 'issues.json', {"issues": []})
+        _write(proj, '2026-W47')
+        _write(proj, '2026-W48')
+        doc = json.loads((proj / '.csiv' / 'metrics.json').read_text(encoding='utf-8'))
+        vh = me.verify_history(proj)
+        ev_ok = all(isinstance(h.get('evidence'), dict) and h['evidence'].get('values')
+                    and h['evidence'].get('weightsUsed') for h in doc['history'])
+        rec('VER-001', '可复算', '写入即固化证据，历史 H 可按自带证据复算（2 条全过）',
+            ev_ok and vh['status'] == 'ok' and vh['entries'] == 2 and vh['verified'] == 2
+            and not vh['mismatched'] and not vh['unverifiable'],
+            {'entries': vh['entries'], 'verified': vh['verified'],
+             'status': vh['status'], 'evidence': ev_ok},
+            expected='entries=2 / verified=2 / status=ok',
+            actual='%s verified=%s' % (vh['status'], vh['verified']))
+
+        # VER-002：手改 H（0.33 → 0.99）必须被抓，且能说出差多少
+        doc['history'][-1]['H'] = 0.99
+        _wj(proj / '.csiv' / 'metrics.json', doc)
+        vh2 = me.verify_history(proj)
+        rc2 = run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(proj)} --verify-history')
+        rec('VER-002', '可复算', '手改 H 被复算抓住：status=mismatch、点名该条、退出 3',
+            vh2['status'] == 'mismatch' and len(vh2['mismatched']) == 1
+            and abs(vh2['mismatched'][0]['delta'] - (0.99 - vh2['mismatched'][0]['recomputed'])) < 1e-6
+            and rc2['exit_code'] == 3,
+            {'status': vh2['status'], 'mismatched': vh2['mismatched'],
+             'exit': rc2['exit_code']},
+            expected='mismatch=1 / exit 3',
+            actual='%s exit=%s' % (vh2['status'], rc2['exit_code']))
+
+        # VER-003：删掉 evidence（等价于 v1.29 之前的条目）→ 不可复算，不许算通过
+        doc['history'][-1]['H'] = vh2['mismatched'][0]['recomputed']  # 先把篡改还原
+        doc['history'][0].pop('evidence', None)
+        _wj(proj / '.csiv' / 'metrics.json', doc)
+        vh3 = me.verify_history(proj)
+        rec('VER-003', '可复算', '缺 evidence 的旧条目判 partial 并退 3（没证据不算通过）',
+            vh3['status'] == 'partial' and len(vh3['unverifiable']) == 1
+            and vh3['verified'] >= 1,
+            {'status': vh3['status'], 'unverifiable': len(vh3['unverifiable']),
+             'verified': vh3['verified']},
+            expected='partial / unverifiable=1',
+            actual='%s unverifiable=%s' % (vh3['status'], len(vh3['unverifiable'])))
+
+        # VER-004：权重换过（记录权重 ≠ 当前 W）→ 报 weightDrift，但按记录权重仍可复算
+        doc2 = {"schema": 1, "history": [{
+            "at": "2026-12-01T00:00:00Z", "week": "2026-W48", "H": 0.4275, "band": "healthy",
+            "p": 0.95, "c": 0.85, "d": 0.04, "e": 0.01, "tau": 5.0, "tfb": 3.0, "f": 0.0,
+            "evidence": {"values": {"p": 0.95, "c": 0.85, "d": 0.04, "e": 0.01, "tau": 5.0,
+                                    "tfb": 3.0, "f": 0.0},
+                         "normalized": {"p": 0.95, "c": 0.85, "d": 0.4, "e": 0.05,
+                                        "tau": 0.0694, "tfb": 0.05, "f": 0.0},
+                         "weightsUsed": {"p": 0.30, "c": 0.25, "d": 0.15, "e": 0.20},
+                         "scalesUsed": {"d": 10.0, "e": 0.20, "tau": 72.0, "tfb": 60.0, "f": 0.05},
+                         "bands": {"healthy": 0.18, "watch": 0.10}}}]}
+        _wj(proj / '.csiv' / 'metrics.json', doc2)
+        vh4 = me.verify_history(proj)
+        rec('VER-004', '可复算', '权重表变更报 weightDrift，但按记录权重仍复算通过（口径演进≠篡改）',
+            vh4['verified'] == 1 and bool(vh4['weightDrift']) and not vh4['mismatched'],
+            {'verified': vh4['verified'], 'weightDrift': vh4['weightDrift'],
+             'mismatched': vh4['mismatched']},
+            expected='verified=1 / weightDrift 非空 / mismatched 空',
+            actual=str(vh4['weightDrift']))
+
+
 def test_maturity_gate_fit():
     """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。
 
@@ -2712,7 +2797,7 @@ def test_theory_coverage():
         {'total': out.get('total'), 'covered': out.get('covered'),
          'uncovered': out.get('uncovered'),
          'results': '%s/%s' % (out.get('resultsPassed'), out.get('resultsTotal'))},
-        expected='44/44 覆盖、无悬空',
+        expected='46/46 覆盖、无悬空',
         actual=str(out.get('covered')) + '/' + str(out.get('total')))
     shutil.rmtree(d0, ignore_errors=True)
 
@@ -3661,6 +3746,7 @@ def main():
     test_failure_evidence()
     test_version_claim()
     test_metrics_theory()
+    test_history_verify()
     test_maturity_gate_fit()
     test_metrics_gate()
     test_structure_and_wiring()

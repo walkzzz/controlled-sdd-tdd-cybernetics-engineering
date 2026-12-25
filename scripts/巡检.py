@@ -323,6 +323,33 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                          "detail": "已关闭 %d 条中仅 %d 条沉淀成用例/规则（%.2f）"
                                    % (loop["closed"], loop["asseted"], loop["rate"]),
                          "basis": "定律 7 闭环增值"})
+    # 历史可复算：H 是数字，可能被手改、算错，或新旧权重混表。
+    # 只有「数与证据不符」算硬偏差（必须红）；「没有 evidence」「权重换过」写进脚注——
+    # 前者是历史遗留（旧版本就没存证据，每天报红只会训练人忽略红灯，定律 4），
+    # 后者是口径变更提示。两者都写进周报，只是不当成「本周出了事」。
+    history_note: List[str] = []
+    hv: Dict[str, Any] = {}
+    try:
+        hv = me.verify_history(project)
+    except Exception as exc:
+        hv = {"status": "unverifiable", "note": "复算失败：%s" % exc, "mismatched": [],
+              "unverifiable": [], "entries": 0, "weightDrift": []}
+    if hv.get("status") == "mismatch":
+        findings.append({"item": "历史 H 与证据不符",
+                         "detail": "、".join("%s H=%s 复算=%s" % (
+                             (x.get("week") or x.get("at")), x.get("H"), x.get("recomputed"))
+                             for x in (hv.get("mismatched") or [])[:3]),
+                         "basis": "A1 可观测才可控 / L2 证据必须可复算"})
+    if hv.get("status") == "partial":
+        history_note.append("%d/%d 条历史没有 evidence，只能当故事；"
+                            "要可复算就从下一次 `度量.py --write` 起自动固化"
+                            % (len(hv.get("unverifiable") or []), hv.get("entries")))
+    if hv.get("weightDrift"):
+        history_note.append("%d 条历史按旧权重复算（趋势断代）：跨条目比较需打标，"
+                            "不是错误" % len(hv["weightDrift"]))
+    if hv.get("caliberDrift"):
+        history_note.append("%d 条历史的归一化标尺与当前 SCALE 不同（口径变更）"
+                            % len(hv["caliberDrift"]))
 
     cad = outer_cadence(doc)
     if cad["days"] is not None:
@@ -407,6 +434,10 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                          "gate_strength": mat["gate_strength"]},
             "gaps": mat.get("gaps") or [], "structure": structure, "loopValue": loop,
             "cadence": cad, "fiveQuestions": five, "findings": findings,
+            "historyVerification": {"status": hv.get("status"),
+                                    "entries": hv.get("entries"),
+                                    "verified": hv.get("verified"),
+                                    "notes": history_note},
             "laws": laws, "quarantine": quar, "mutation": mutation,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
@@ -524,6 +555,10 @@ def render(r: Dict[str, Any]) -> str:
             L.append("- **%s**：%s（依据 %s）" % (f["item"], f["detail"], f["basis"]))
     else:
         L.append("- 无。")
+    hvn = (r.get("historyVerification") or {}).get("notes") or []
+    if hvn:
+        L += ["", "### 证据完整性（提示，不计偏差）", ""]
+        L += ["- " + n for n in hvn]
     L += ["", "## 下一步", "", r["nextStep"] or "—", "",
           "> 纪律：本报表里每个数字都要能下钻到构建/PR/缺陷单；算不出的写「不可测」，不填 0。", ""]
     return "\n".join(L)

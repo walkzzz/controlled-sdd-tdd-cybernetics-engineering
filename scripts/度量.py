@@ -783,6 +783,107 @@ def loop_value_rate(project: Path) -> Dict[str, Any]:
     return {"rate": rate, "closed": len(closed), "asseted": len(asseted), "note": note}
 
 
+def verify_history(project: Path) -> Dict[str, Any]:
+    """把历史条目按**当时记录的输入与权重**重算一遍，看 H 是不是「算出来的」。
+
+    为什么需要：`metrics.json` 里的 H 是一个数，它可以被手改、被脚本 bug 改，也可以因为
+    `W` / `SCALE` 改了而**新旧口径混在一张表里**。三种情况都会让趋势图看起来正常，
+    但只有第一种是篡改。所以校验要分三层：
+
+      1. **可复算**：用条目自带的 `evidence.values` + `evidence.weightsUsed` + `normalized`
+         重算 H，容差 1e-4。对不上 = 数与证据不符（手改或算错）。
+      2. **口径漂移**：用**当前** `SCALE` 把 `evidence.values` 重新归一化，与记录的
+         `normalized` 比。对不上 = 归一化口径变过（旧条目没错，但跨条目比较要打标）。
+      3. **权重漂移**：记录权重 vs 当前 `W` 归一化后比。变了 = 权重表改过，
+         趋势断代要说明，不是错误。
+
+    没有 `evidence` 的旧条目一律进 `unverifiable`，**不计为通过**：没有证据的历史只能当
+    故事，不能当数据（A1 可观测才可控）。
+    """
+    doc = load_history(project)  # 损坏直接抛，交主流程统一报
+    hist = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
+    measured = [h for h in hist if h.get("H") is not None]
+    if not measured:
+        return {"status": "no-history", "entries": 0, "verified": 0,
+                "mismatched": [], "unverifiable": [], "caliberDrift": [],
+                "note": "没有 H 非 null 的历史条目：先跑 度量.py --input … --write"}
+
+    verified, mismatched, unverifiable = 0, [], []
+    caliber_drift, weight_drift = [], []
+    tol = 1e-4
+    for e in measured:
+        ev = e.get("evidence")
+        if not isinstance(ev, dict) or not isinstance(ev.get("values"), dict) \
+                or not isinstance(ev.get("weightsUsed"), dict):
+            unverifiable.append({"at": e.get("at"), "week": e.get("week"),
+                                 "reason": "无 evidence（v1.29 及更早写入的条目）"})
+            continue
+        values, weights = ev["values"], ev["weightsUsed"]
+        normed = ev.get("normalized") if isinstance(ev.get("normalized"), dict) else None
+        recomputed, ok = 0.0, True
+        for k, w in weights.items():
+            v = values.get(k)
+            if v is None:
+                ok = False
+                continue
+            nv = normed.get(k) if normed else norm(k, float(v))
+            if nv is None:
+                ok = False
+                continue
+            recomputed += (1.0 if k in ("p", "c") else -1.0) * float(w) * float(nv)
+        recomputed = round(recomputed, 4)
+        h = e.get("H")
+        if not ok or not isinstance(h, (int, float)) or abs(float(h) - recomputed) > tol:
+            mismatched.append({"at": e.get("at"), "week": e.get("week"),
+                               "H": h, "recomputed": recomputed,
+                               "delta": None if not isinstance(h, (int, float))
+                                        else round(float(h) - recomputed, 4)})
+        else:
+            verified += 1
+        # 口径漂移：当前 SCALE 归一化后是否还与记录一致
+        if normed:
+            now = {k: norm(k, float(values[k])) for k in normed if values.get(k) is not None}
+            diff = [k for k in normed if values.get(k) is not None
+                    and now.get(k) is not None and abs(float(now[k]) - float(normed[k])) > tol]
+            if diff:
+                caliber_drift.append({"at": e.get("at"), "week": e.get("week"),
+                                      "metrics": diff})
+        # 权重漂移：记录权重 vs 当前权重（按同一组可用项归一）
+        avail = [k for k in weights if values.get(k) is not None]
+        if avail:
+            tot = sum(W[k] for k in avail)
+            cur = {k: round(W[k] / tot, 4) for k in avail} if tot else {}
+            if any(abs(float(cur.get(k, 0)) - float(weights.get(k, 0))) > 1e-3 for k in avail):
+                weight_drift.append({"at": e.get("at"), "week": e.get("week")})
+
+    bad = bool(mismatched)
+    partial = bool(unverifiable)
+    status = "mismatch" if bad else ("partial" if partial else "ok")
+    note = ("全部条目可用自带证据复算" if status == "ok" else
+            ("有 %d 条 H 与证据不符（手改或算错）：先查清再谈趋势" % len(mismatched) if bad else
+             "%d 条没有 evidence，只能当故事不能当数据" % len(unverifiable)))
+    return {"status": status, "entries": len(measured), "verified": verified,
+            "mismatched": mismatched, "unverifiable": unverifiable,
+            "caliberDrift": caliber_drift, "weightDrift": weight_drift,
+            "note": note}
+
+
+def build_evidence(m: Dict[str, Any]) -> Dict[str, Any]:
+    """把一次测量的输入固化成可复算证据，随条目一起落盘。
+
+    只存「重算 H 需要的全部东西」：原始项、归一化结果、实际使用的权重、归一化标尺与分级线。
+    这样三个月后 `W` 或 `SCALE` 改了，旧条目仍能按当时口径复算，口径变更是另一条报告。
+    """
+    values = {k: m["values"].get(k) for k in W}
+    return {"values": values,
+            "normalized": {k: norm(k, float(values[k])) if values[k] is not None else None
+                           for k in W},
+            "weightsUsed": dict(m.get("weightsUsed") or {}),
+            "scalesUsed": dict(SCALE),
+            "bands": {"healthy": BAND_HEALTHY, "watch": BAND_WATCH},
+            "carried": m.get("carried") or {}}
+
+
 class MetricsCorrupted(Exception):
     """`.csiv/metrics.json` 存在但解析不了 —— 必须与「还没有历史」区分开。
 
@@ -890,6 +991,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--window-days", type=int, help="d 的统计窗口（天），默认用台账全期")
     ap.add_argument("--min-severity", choices=("blocker", "critical", "major", "minor", "trivial"),
                     help="d/τ 只统计该严重度及以上")
+    ap.add_argument("--verify-history", action="store_true",
+                    help="把历史 H 按条目自带证据重算一遍：手改/算错=退 3；无 evidence=不可复算，也算未通过")
     args = ap.parse_args(argv)
 
     project = Path(args.project).resolve()
@@ -909,6 +1012,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 2
 
     try:
+        if args.verify_history and not args.input:
+            vh = verify_history(project)
+            print(json.dumps(vh, ensure_ascii=False))
+            # 「复算不过」和「没法复算」都不许算通过：一个是数与证据不符，一个是根本没证据。
+            return 0 if vh["status"] == "ok" else (2 if vh["status"] == "no-history" else 3)
         if args.report and not args.input:
             text = week_report(project, args.risk)
             out = project / ".csiv" / "周报.md"
@@ -1010,6 +1118,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                  "H": m["H"], "band": m["band"]}
         try:
             entry.update({k: m["values"].get(k) for k in W})
+            # 证据随条目落盘：没有 evidence 的历史只能当故事，`--verify-history` 会把它算未通过。
+            entry["evidence"] = build_evidence(m)
             if args.intervention:
                 # 不记录干预，`成熟度.py` 的自适应证据永远是 0，M5 结构上不可达——
                 # 「改变了什么、凭什么」必须是数据的一部分，不是复盘里的口头补充。
