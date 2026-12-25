@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-25T11:01:43Z",
+  "generated": "2026-12-25T11:11:21Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -20,7 +20,7 @@
     "references/templates.md": "312fa2e0f35e1be2d48c8c7898d07bd7693508ddf438a0723aa618017bbb4056",
     "references/workflow.md": "f30bbbdc0186d68c0b3934f5bb8991c81c4284e5e4b00cd30e07388bc5cee1f8",
     "references/经验库.md": "cd7e171f83de9f3380d890dc73832f52adef9c8fe6b51111a892dd401e278656",
-    "references/缺口清单.md": "d036339dd191fb1610601193e5cc690d529b779c0fdfe2a3b0e3ed11cf70aef4",
+    "references/缺口清单.md": "a18fc3bde05c4275f20fed22f66130526add898bbab2fc7580137b08d2c4bda7",
     "scripts/check_state_commands.py": "9e1eef74d49a1c9d62f77289e0f8b4e16a5a4d4b4c37971c34e36c4a94ad435d",
     "scripts/check_traceability.py": "29cae4a4f69a574e7282626f869247bfcda3e0b9ec11be7697ca07a41677b11f",
     "scripts/collect_evidence.sh": "4e2cc1fda90754913a369dd7a84a0bf055d317fe3e06a01561a5b4358813c1c3",
@@ -50,7 +50,7 @@
     "scripts/运行全套测试.py": "fab74f7789449d29d7fb935fbe831754ea1b8bcf497664afcc4ead5d193486dd",
     "scripts/采集.py": "c39ff7bdb3159d336767c1e5e05290fa55daa1da3ea44e71c238d6deaa99cb1b",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
-    "SKILL.md": "fd659dd13e4df12c57296113d7988bff6cc727ffae24731eeb28b8b62497ecd2",
-    "变更记录.md": "0c23e2dc79b8b5e3ff39963fa1d134cc9e596d0169bb95a8b7230956675ef486"
+    "SKILL.md": "8bf619e4f6b8888ecf2d3e4cee94ce6c34d7f22215bbfc50fcb989712a49525c",
+    "变更记录.md": "52812c31bb48d15857ce3f3372a3495bdacf2fea0fd238348c6e509576e30a9e"
   }
 }
