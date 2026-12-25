@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.28.0
+  version: 1.28.1
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.28.0
+version: 1.28.1
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -110,6 +110,8 @@ doctor 校验：python3/bash 可用、Skill 脚本与模板齐全、`state.json`
 7. **定级再上强度（定律 4）**：动工前跑 `python3 scripts/成熟度.py <项目根>`。`gate_fit` 为「被绕过 / 流于形式 / 形同虚设」时**先补缺层**，不得跨级上阻断；`--declare` 只算申报，不算证据。
 8. **有数才算完成（A1 可观测性）**：收尾前跑 `python3 scripts/度量.py <项目根> --input <观测.json> --write`（或 `--report` 出周报）。算不出就如实写 `insufficient-data` 与缺哪项，**禁止拿 0、估计值或历史值冒充本周实测**；`band=alert`（H < 0.10）时完成声明必须写出 H 与本次触发的控制律动作。
 9. **数要有人用（L2 必须接到 L3）**：项目有 `.csiv/state.json.gate_mode` 时，`gate.sh` 必须由 `度量门.py` 消费 H；`block` 态 H 预警或不可测即 FAIL，别让度量只写进表格没人看。关闭问题用 `--resolution` 写清沉淀到哪条用例/规则（`--strict` 会拒绝「只改代码」的关闭）。
+10. **TDD 工艺纪律（语言无关）**：开工前在规格卡/任务卡列 Test List，一次只让一个测试红；RED 必须亲眼看到「因目标行为缺失」而失败（编译/解析/占位失败也算合法红灯），**红灯期间不得改生产代码**（绿灯棘轮：实验失败先回绿灯再补测）；GREEN 取最小改动并按把握换挡（Obvious / Fake It / Triangulation / One to Many，连续意外红灯立即降档）；REFACTOR 消除测试与代码之间及实现内部的重复才算闭环。提交前全绿（Clean Check-in），禁止注释/跳过/放宽测试凑绿；测试充分性按风险定价（写测试直到恐惧变成无聊），删测试须满足「额外信心或讲清另一场景」双标准。细则 → `references/tdd-craft.md`。
+11. **SDD / BDD 工艺纪律（语言无关）**：规格是唯一事实源——每条需求有稳定 ID、可判定的验收标准与验证方法，存量系统只写 delta 规格（现行事实 → 本次变更 → 不变式），规格变更走 CR 并同步验收用例（细则 → `references/sdd-craft.md`）。业务行为用「规则 + 示例」与 Given/When/Then 场景写成可执行验收，与需求 ID 绑定并保持活文档；BDD 不替代单元级红绿重构，规格、场景与实现不一致即停（细则 → `references/bdd-craft.md`）。
 
 ## 二、路由（按不确定性与影响半径裁剪）
 
@@ -171,6 +173,9 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 - 做自评或成熟度评估 → `references/maturity-and-evals.md`
 - **要公理、定律、阈值口径、H 公式与失控诊断 → `references/system-theory.md`（理论基线，脚本是它的执行器）**
 - **想知道「还有多少理论没落地」→ `references/缺口清单.md`（10 条已登记：本机不可测 / 未实现 / 待拍板，每条带补齐条件；`scripts/理论覆盖.py` 会统计条数并校验补齐条件不是空话）**
+- 需要 TDD 微循环手感、变绿换挡、测试取舍与提交前自查 → `references/tdd-craft.md`（语言无关）
+- 需要 SDD 规格写法、验收判据、delta 规格与可追踪矩阵 → `references/sdd-craft.md`（语言无关）
+- 需要 BDD 行为场景、规则 + 示例表与可执行验收分层 → `references/bdd-craft.md`（语言无关）
 
 ## 九、理论内核（测试系统理论，随 Skill 分发）
 

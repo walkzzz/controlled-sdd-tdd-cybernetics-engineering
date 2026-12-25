@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-25T13:06:36Z",
+  "generated": "2026-12-25T13:15:06Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -12,11 +12,14 @@
     "assets/验证矩阵.md": "b2789caa936cba163d83a9481dc9c5fb837346724cb73d3c1de29deca86f2e9e",
     "evals/adversarial-cases.md": "2c6f8924ca1aa1837873032b0d842e623ccab6b2eea0e2c25202cdcc384681a4",
     "README.md": "cd3e9a2fd9da53a34b22304c0c0314d6558740e70a398bad0732985b2674b3b9",
+    "references/bdd-craft.md": "b29a7e6d28488e12f56ec85e1d01f32630aae6fe8507e2208c8fa66eb57ba5e3",
     "references/evidence-and-commands.md": "a8a752bd2fc6bcbde805ad50f21437702c4dafc880658ddf54ea054d71517660",
     "references/maturity-and-evals.md": "19b111f196a2d1b0ca5e1c1ecede6bb9b86d78fe0f9b96b7db242bf0756cd5d8",
+    "references/sdd-craft.md": "e4492008205e104cdd45d8bf03748039fafc8662e64c1cfd69a4d6017891a413",
     "references/security-boundaries.md": "c70df5ec6f76514efc41ca73a8b32ecca34b3d99ff79acf0675f6e0d921aba08",
     "references/system-theory.md": "8b2b0bcc51a3ca49a3d9382f5f7a57124b8917fc4e735b2e8abcf8186a335cea",
     "references/tailoring.md": "84fbadda0d8c75ce510e583e49493d49cbfe2b7e8eb5c77d09b05a1f8e0a2779",
+    "references/tdd-craft.md": "e2f51172dd2d5fa162c990504ba552b9b5ce3bcc74ec6f82c00453dc8f31c6c7",
     "references/templates.md": "312fa2e0f35e1be2d48c8c7898d07bd7693508ddf438a0723aa618017bbb4056",
     "references/workflow.md": "f30bbbdc0186d68c0b3934f5bb8991c81c4284e5e4b00cd30e07388bc5cee1f8",
     "references/经验库.md": "cd7e171f83de9f3380d890dc73832f52adef9c8fe6b51111a892dd401e278656",
@@ -50,7 +53,7 @@
     "scripts/运行全套测试.py": "540bc5ff720d26b8f6d90ee378c01a931e8d2ffc1a0711668a4a295b5ceeef36",
     "scripts/采集.py": "43e9ef8f0e233c88eebacf28a38bd586938323ff93da244d5bacd35217c5fd68",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
-    "SKILL.md": "0e6d9ddff3339fd92389fc968de45a5e047072f23141215101ff9d49aa1866d4",
-    "变更记录.md": "5ea84b9faab216121bba4e2b9cd2ffa18e98235f281e2b29b75996a1c5257c05"
+    "SKILL.md": "d721ff985b41ffd5d03d3475449ec8ad619bfb2cd38f6642f016f4d729e05105",
+    "变更记录.md": "6e09ff7666a3be17de892862a059c5599060e6ca3add91b93b3e73e6ae9ac1aa"
   }
 }
