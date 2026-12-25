@@ -118,6 +118,24 @@ def _green_results(dirpath):
     p.write_text(json.dumps({'results': rows}, ensure_ascii=False), encoding='utf-8')
     return p
 
+def _receipt_fixture(dirpath, version=None):
+    """造一份自洽的发布回执，供审计类用例消费。
+
+    为什么也要自备：`~/.skillhub/csiv_publish_receipts.json` 是**本机状态**。开发机上有
+    （发过版），干净检出（CI）上没有——于是同一批审计用例在开发机上绿、在 CI 上红，
+    或者反过来「没有回执就整段早退」，把覆盖与缺口核对一起跳过（实测 2026-12-25）。
+    """
+    ver = version or _meta_version()
+    p = Path(dirpath) / 'receipts.json'
+    p.write_text(json.dumps({'@user_c9c99682/controlled-sdd-tdd-cybernetics-engineering': {
+        'version': ver, 'versionId': 990001, 'contentFingerprint': 'f' * 64,
+        'zipBytes': 1000, 'contentBytes': 3000, 'fileCount': 100,
+        'history': [{'version': ver, 'versionId': 990001, 'contentFingerprint': 'f' * 64,
+                     'zipBytes': 1000, 'contentBytes': 3000, 'fileCount': 100}]}},
+        ensure_ascii=False, indent=2), encoding='utf-8')
+    return p
+
+
 
 def _mini_yaml(text):
     """【中】不依赖 PyYAML 的最小 frontmatter 解析：支持一层嵌套映射。
@@ -2561,13 +2579,25 @@ def test_theory_coverage():
         m = Path(d) / 'bad.json'
         _wj(m, {"items": [{"id": "X9", "kind": "定律", "title": "没用例", "impl": ["scripts/度量.py"],
                            "cases": []}]})
+        rc3 = _receipt_fixture(d)
+        green = _green_results(d)
+        # 两个分支都要：有回执（开发机常态）与无回执（干净检出/CI 首跑）。
+        # 无回执那一支以前是整段早退，于是 CI 上 AUD-7/AUD-8 从来没被执行过。
         r3 = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
-                 env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(res)})
+                 env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(green),
+                      'CSIV_RECEIPT_FILE': str(rc3)})
+        r3b = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
+                  env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(green),
+                       'CSIV_RECEIPT_FILE': str(Path(d) / 'no_such_receipt.json')})
         o3 = json.loads(r3['stdout']) if r3['stdout'].strip().startswith('{') else {}
-    rec('AUD-008', '发布', '理论覆盖不足时发布审计失败并点名 AUD-7',
-        r3['exit_code'] != 0 and o3.get('status') == 'audit-fail' and 'AUD-7' in (o3.get('failed') or []),
-        {'status': o3.get('status'), 'failed': o3.get('failed'), 'exit': r3['exit_code']},
-        expected='audit-fail / failed 含 AUD-7', actual=str(o3.get('status')))
+        o3b = json.loads(r3b['stdout']) if r3b['stdout'].strip().startswith('{') else {}
+    rec('AUD-008', '发布', '理论覆盖不足时发布审计失败并点名 AUD-7（有/无回执两条路都查）',
+        r3['exit_code'] != 0 and o3.get('status') == 'audit-fail' and 'AUD-7' in (o3.get('failed') or [])
+        and r3b['exit_code'] != 0 and 'AUD-7' in (o3b.get('failed') or []),
+        {'withReceipt': o3.get('status'), 'noReceipt': o3b.get('status'),
+         'failed': o3.get('failed'), 'failedNoReceipt': o3b.get('failed')},
+        expected='两支都 audit-fail 且 failed 含 AUD-7',
+        actual='%s / %s' % (o3.get('status'), o3b.get('status')))
 
     # 缺口清单最容易退化成空壳：表格还在、行数还对，但「补齐条件」写「后续完善」。
     # 那种清单比没有更误导（读者以为已经登记清楚），所以按内容查，不按行数查。
@@ -2599,14 +2629,31 @@ def test_theory_coverage():
         m = Path(d) / 'ok.json'
         _wj(m, {"items": [{"id": "K1", "kind": "定律", "title": "占位", "impl": ["scripts/度量.py"],
                            "cases": ["COV-001"]}]})
+        rc4 = _receipt_fixture(d)
+        green4 = _green_results(d)
         r4 = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
-                 env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(res)})
+                 env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(green4),
+                      'CSIV_RECEIPT_FILE': str(rc4)})
+        r4b = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
+                  env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(green),
+                       'CSIV_RECEIPT_FILE': str(Path(d) / 'no_such_receipt.json')})
         o4 = json.loads(r4['stdout']) if r4['stdout'].strip().startswith('{') else {}
+        o4b = json.loads(r4b['stdout']) if r4b['stdout'].strip().startswith('{') else {}
     a8 = [f for f in (o4.get('findings') or []) if f.get('check') == 'AUD-8']
-    rec('AUD-009', '发布', '审计里 AUD-8 独立核对缺口清单（条数+可执行性）',
-        len(a8) == 1 and a8[0]['ok'] is True and '条' in a8[0]['detail'],
-        {'AUD-8': a8, 'failed': o4.get('failed')},
-        expected='AUD-8 ok 且报出缺口条数', actual=str(a8))
+    # 无回执那一支：AUD-7/AUD-8 仍要执行（缺数据不等于通过），回执类痕迹只许标 skipped。
+    a8b = [f for f in (o4b.get('findings') or []) if f.get('check') == 'AUD-8']
+    rec('AUD-009', '发布', '审计里 AUD-8 独立核对缺口清单（条数+可执行性），无回执时照查',
+        len(a8) == 1 and a8[0]['ok'] is True and '条' in a8[0]['detail']
+        and len(a8b) == 1 and a8b[0]['ok'] is True
+        # 无回执时必须落成 audit-no-receipt：回执类（AUD-1..6）标 skipped 且不算通过，
+        # 覆盖与缺口（AUD-7/8）照常执行——「缺数据当通过」和「缺数据当失败」都不许。
+        and o4b.get('status') == 'audit-no-receipt'
+        and sorted(o4b.get('skipped') or []) == ['AUD-1', 'AUD-2', 'AUD-3', 'AUD-4', 'AUD-5', 'AUD-6']
+        and not (o4b.get('failed') or []),
+        {'AUD-8': a8, 'AUD-8noReceipt': a8b, 'failed': o4.get('failed'),
+         'noReceiptStatus': o4b.get('status'), 'skipped': o4b.get('skipped')},
+        expected='AUD-8 ok 且报出缺口条数；无回执时仍执行 AUD-7/8、只标 skipped',
+        actual=str(a8b))
     # 全部用例都已跑完（含 AUD-009）——夹具要**重写一次**再判：上面那份是函数开头拍的快照，
     # 里面还没有 AUD-009（GAPREG 这一行正是靠它钉住的）。
     res = _results_fixture(d0)
@@ -3300,8 +3347,10 @@ def test_bash_runtime():
     都会被它接走：未装发行版时只打印一串中文提示并不执行脚本，于是整套 .sh 用例
     集体假红——环境噪声冒充缺陷，比缺陷本身更难查（实测 2026-12-25）。
     """
-    rc = run('bash -c "test -d /c/Users && echo msys-ok"')
-    rec('ENV-001', '环境', 'bash 探针落到真 Git Bash（/c/Users 可见）',
+    # 探针要分平台：`/c/Users` 只有 Git Bash 认，Linux CI 上这条断言问的是别的东西。
+    probe = 'test -d /c/Users && echo msys-ok' if os.name == 'nt' else 'echo msys-ok'
+    rc = run('bash -c "%s"' % probe)
+    rec('ENV-001', '环境', 'bash 能真执行脚本（Windows 上须落到 Git Bash，/c/Users 可见）',
         rc['exit_code'] == 0 and 'msys-ok' in rc['stdout'],
         rc, expected='exit 0 且输出 msys-ok',
         actual='exit=%s out=%s err=%s' % (rc['exit_code'], rc['stdout'][:60], rc['stderr'][:80]))
