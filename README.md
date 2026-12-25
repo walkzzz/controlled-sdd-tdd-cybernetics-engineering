@@ -51,7 +51,7 @@ python scripts/成熟度.py <项目根>                            # 定级 M1-M
 python scripts/结构体检.py 层级.json                         # 判金字塔形状 / 内环速度 / 断言密度（定律 2）
 python scripts/巡检.py <项目根> --risk b2b                   # 外环：四层证据 + S(t) 逐项趋势 + 五问 -> .csiv/周报.md（自动读 .csiv/layers.json）
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
-python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 才落 L1/L2/L3
+python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 落 L1/L2/L3 + .csiv/layers.json 骨架（空槽位为 null）
 bash scripts/gate.sh M <项目根>                              # 有 gate_mode 时自动过 度量门.py
 ```
 

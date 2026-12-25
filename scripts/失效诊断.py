@@ -198,7 +198,11 @@ def diagnose(project: Path, layers: Optional[Dict[str, Any]] = None,
         unit = cts["unit"]["count"] or 0
         api = cts["api"]["count"] or 0
         e2e = cts["e2e"]["count"] or 0
-        if unit > 0 and api == 0 and e2e == 0:
+        if unit == 0 and api == 0 and e2e == 0:
+            # 三层全 0 = 没有数据，不是「三层都有」也不是「缺集成层」。
+            found["⑥"] = {"status": "unknown",
+                          "why": "分层统计里三层用例数全为空或 0：填了槽位但没填数，形状无从判断"}
+        elif unit > 0 and api == 0 and e2e == 0:
             found["⑥"] = {"status": "hit",
                           "why": "单测 %d 条但接口层 0 条、E2E 0 条：只能证明「零件没坏」" % unit}
         elif unit == 0 and (api or e2e):

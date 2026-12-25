@@ -212,8 +212,11 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
         {"q": "有无未完成 RCA 的 P0/P1？", "a": "需人工核对（无 RCA 数据源）", "auto": False},
         {"q": "用例变更是否伴随断言调整？",
          "a": ("不可测：未提供分层统计" if structure.get("status") == "unmeasured"
-               else "断言密度 %s" % (structure.get("assertDensity") if structure.get("assertDensity") is not None else "—")),
-         "auto": structure.get("status") != "unmeasured"},
+               else ("不可测：分层统计没填数（%s）" % (structure.get("reason") or "槽位为空")
+                     if structure.get("status") == "insufficient-data"
+                     else "断言密度 %s" % (structure.get("assertDensity")
+                                           if structure.get("assertDensity") is not None else "—"))),
+         "auto": structure.get("status") in ("ok", "structure-suspect")},
         {"q": "Flaky 隔离区是否超 5%？",
          "a": ("不可测：无 f 数据" if f_value is None else
                ("是（f=%.3f）" % f_value if f_value > th["f"] else "否（f=%.3f）" % f_value)),
@@ -262,11 +265,14 @@ def render(r: Dict[str, Any]) -> str:
     L += ["", "成熟度：**%s**；门禁适配：%s" % (r["maturity"]["level"], r["maturity"]["gate_fit"]), "",
           "## 结构（定律 2）", "",
           ("未提供分层统计，形状不判定。" if r["structure"].get("status") == "unmeasured" else
-           "- 形状：%s（e2e %.0f%% / 单测 %.0f%%）\n- 断言密度：%s\n- 单测时长：%s 分钟"
-           % (r["structure"]["shape"], r["structure"]["e2eShare"] * 100,
-              r["structure"]["unitShare"] * 100,
-              r["structure"].get("assertDensity"),
-              r["structure"].get("unitMinutes"))), ""]
+           ("分层统计已就位但没填数（%s）：形状不判定，回去把 count/minutes/asserts 填上。"
+            % (r["structure"].get("reason") or "槽位为空")
+            if r["structure"].get("status") == "insufficient-data" else
+            "- 形状：%s（e2e %.0f%% / 单测 %.0f%%）\n- 断言密度：%s\n- 单测时长：%s 分钟"
+            % (r["structure"]["shape"], r["structure"]["e2eShare"] * 100,
+               r["structure"]["unitShare"] * 100,
+               r["structure"].get("assertDensity"),
+               r["structure"].get("unitMinutes")))), ""]
 
     # 状态向量趋势：H 涨了不等于每项都在好转，必须逐项看方向。
     def _fmt(v, key):

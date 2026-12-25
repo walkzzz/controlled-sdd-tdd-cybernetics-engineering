@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.15.0
+  version: 1.16.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.15.0
+version: 1.16.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -223,9 +223,9 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 
 **六类一次过体检**：`python3 scripts/失效诊断.py <项目根> [--layers 层级.json] [--risk b2b]` 把六类逐个判成 **命中 / 未命中 / 不可测**，并给对策与定律编号。它自己会去找材料：`metrics.json` 的最新 H 与 S(t)、`state.json` 的 `gate_mode`/`gate_hits`、`结构体检.py` 的形状判定。退出码 3 = 有命中、2 = 数据不足（多数不可测）、0 = 干净。**「不可测」不是「未命中」**：空项目得到的是六项全不可测 + 退出 2，而不是一片全绿——报告清白但什么都没看，比红更危险。
 
-**新项目接线**：`python3 scripts/接线.py <项目根> --risk b2b`（默认 dry-run，只打印计划），加 `--apply` 才落 L1 准出判据、L2 空档案、L3 `gate_mode: alarm`。它不覆盖已有判据、不改人定过的 `gate_mode`；请求 `block` 但按请求强度算出的适配不是「有效」时拒绝（退出 4）。定律 4 判的是**请求强度下的适配**，不是当前适配——M1 没门禁时 `gate_fit` 本就是「有效」，但这不代表能一步跳到 block。
+**新项目接线**：`python3 scripts/接线.py <项目根> --risk b2b`（默认 dry-run，只打印计划），加 `--apply` 才落 L1 准出判据、L2 空档案 + `.csiv/layers.json` 分层骨架、L3 `gate_mode: alarm`。它不覆盖已有判据、不改人定过的 `gate_mode`、不覆盖已有的 `layers.json`；请求 `block` 但按请求强度算出的适配不是「有效」时拒绝（退出 4）。定律 4 判的是**请求强度下的适配**，不是当前适配——M1 没门禁时 `gate_fit` 本就是「有效」，但这不代表能一步跳到 block。写出的 `layers.json` 只给槽位（`unit/api/e2e` 的 `count/minutes/asserts` 全为 `null`），**不预填 0**：0 会被读成「这层没有用例」，`null` 才表示「还没填」，后者会老老实实让形状检查停在不可测。
 
-**外环巡检**：`python3 scripts/巡检.py <项目根> --risk b2b [--layers 层级.json]` 一次汇总四层证据、成熟度与门禁适配、结构形状、闭环增值率、双环节奏，写成 `.csiv/周报.md`，并逐条回答附录 B.2 的五问（能自动答的标「自动」，答不了的写「需人工」，不编）。结论为 `ok / alert / insufficient-data`，后两者退出 3。它会专门抓两种「装了但没用」的状态：**外环节奏过慢**（度量间隔中位 > 14 天）、**双环倒置**（tfb 已不短于外环间隔，巡检拿到的是过期反馈），以及**门禁虚设**（block 态跑了两周以上、`gate_hits.blocked` 仍为 0）。理论 §4 的稳定条件是 \(T_{in} \ll T_{out}\)：内环有 RGR 和门禁盯着，外环若靠「想起来才看」，复盘就只能靠记忆。周报里还有一段**状态向量趋势**：七个分量逐项给本周/上周/方向/判读——H 是加权值，单项恶化会被别的改善掩盖，所以必须逐项看。分层统计会**自动发现** `.csiv/layers.json`，不必每次手传。
+**外环巡检**：`python3 scripts/巡检.py <项目根> --risk b2b [--layers 层级.json]` 一次汇总四层证据、成熟度与门禁适配、结构形状、闭环增值率、双环节奏，写成 `.csiv/周报.md`，并逐条回答附录 B.2 的五问（能自动答的标「自动」，答不了的写「需人工」，不编）。结论为 `ok / alert / insufficient-data`，后两者退出 3。它会专门抓两种「装了但没用」的状态：**外环节奏过慢**（度量间隔中位 > 14 天）、**双环倒置**（tfb 已不短于外环间隔，巡检拿到的是过期反馈），以及**门禁虚设**（block 态跑了两周以上、`gate_hits.blocked` 仍为 0）。理论 §4 的稳定条件是 \(T_{in} \ll T_{out}\)：内环有 RGR 和门禁盯着，外环若靠「想起来才看」，复盘就只能靠记忆。周报里还有一段**状态向量趋势**：七个分量逐项给本周/上周/方向/判读——H 是加权值，单项恶化会被别的改善掩盖，所以必须逐项看。分层统计会**自动发现** `.csiv/layers.json`，不必每次手传。骨架里只有 `null` 槽位时，周报写「已就位但没填数：形状不判定」并保留退出 3——有文件不等于有证据。
 
 **M5 的通路**：自适应证据来自 `.csiv/metrics.json` 里带 `interventions` 的记录，所以改阈值/规则时必须写进去——`python3 scripts/度量.py <项目根> --input 观测.json --write --intervention "cΔ 阈值 75→80，依据控制律②"`。不记干预，`成熟度.py` 看到的 `adaptiveEvidence` 永远是 false，M5 在结构上不可达。
 

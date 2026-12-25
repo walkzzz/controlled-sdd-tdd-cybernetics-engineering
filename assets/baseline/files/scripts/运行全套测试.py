@@ -1794,7 +1794,8 @@ def test_structure_and_wiring():
         wrote = (p / 'docs' / '准出判据.md').exists() or (p / '.csiv').exists()
     rec('WIR-001', '接线', '默认 dry-run：只打印计划，一个文件都不落盘',
         r['exit_code'] == 0 and j['status'] == 'dry-run' and not wrote
-        and {w['path'] for w in j['writes']} == {'docs/准出判据.md', '.csiv/metrics.json', '.csiv/state.json'},
+        and {w['path'] for w in j['writes']} == {'docs/准出判据.md', '.csiv/metrics.json',
+                                                '.csiv/layers.json', '.csiv/state.json'},
         {'exit': r['exit_code'], 'writes': [w['path'] for w in j['writes']], 'wrote': wrote},
         expected='dry-run / 未写盘', actual=f"{j['status']}/{wrote}")
 
@@ -2255,6 +2256,54 @@ def test_trend_and_autolayers():
         expected='⑥ hit / layersSource=auto', actual=str(out['found']['⑥']['status']))
 
 
+def test_layers_skeleton():
+    """WIR-004 + PAT-008 + FAI-006：分层骨架只给槽位，空槽位不许变成任何结论。
+
+    空骨架（null）和「三层都是 0」在数值上一样，在语义上完全不同：一个是没填，一个是真没有。
+    这三条用例保证报告在这两种情况下都只说「不可测」，既不崩也不发健康证。
+    """
+    wire = SKILL / 'scripts' / '接线.py'
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = run(f'{PY} {q(wire)} {q(p)} --risk internal --apply')
+        plan = json.loads(r['stdout'])
+        lj = json.loads((p / '.csiv' / 'layers.json').read_text(encoding='utf-8'))
+        r2 = run(f'{PY} {q(wire)} {q(p)} --risk internal --apply')
+        plan2 = json.loads(r2['stdout'])
+    rec('WIR-004', '接线', '接线同时落分层骨架：三层槽位为 null，已存在则不覆盖',
+        r['exit_code'] == 0 and '.csiv/layers.json' in plan['applied']
+        and lj['unit']['count'] is None and lj['e2e']['asserts'] is None
+        and '.csiv/layers.json' in [s['path'] for s in plan2['skipped']],
+        {'applied': plan['applied'], 'unit': lj['unit'], 'secondSkipped': [s['path'] for s in plan2['skipped']]},
+        expected='首次写 layers.json（null 槽位）；第二次跳过', actual=str(plan['applied']))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'layers.json', {"unit": {"count": None, "minutes": None, "asserts": None},
+                                          "api": {"count": None}, "e2e": {"count": None}})
+        xj = _load_script('巡检.py')
+        res = xj.inspect(p, 'internal')
+        text = xj.render(res)
+    rec('PAT-008', '巡检', '分层骨架全 null 时周报不崩、不判形状、五问标不可测',
+        res['structure'].get('status') == 'insufficient-data'
+        and '没填数' in text
+        and [q for q in res['fiveQuestions'] if q['q'].startswith('用例变更')][0]['auto'] is False,
+        {'status': res['structure'].get('status'), 'hint': res['structure'].get('reason')},
+        expected='insufficient-data / 「没填数」/ 五问需人工', actual=str(res['structure'].get('status')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'layers.json', {"unit": {"count": 0}, "api": {"count": 0}, "e2e": {"count": 0}})
+        r3 = run(f'{PY} {q(SKILL/"scripts"/"失效诊断.py")} {q(p)} --json')
+        out = json.loads(r3['stdout'])
+    rec('FAI-006', '失效诊断', '三层用例数全 0 时 ⑥ 判「不可测」，不许说成「三层都有」',
+        out['found']['⑥']['status'] == 'unknown' and '全为空或 0' in out['found']['⑥']['why'],
+        {'why6': out['found']['⑥']['why']},
+        expected='⑥ unknown（槽位空≠没有用例）', actual=out['found']['⑥']['status'])
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2284,6 +2333,7 @@ def main():
     test_failure_modes()
     test_density_and_mttr()
     test_trend_and_autolayers()
+    test_layers_skeleton()
     test_license_terms()
     test_line_endings()
     test_retro_close()

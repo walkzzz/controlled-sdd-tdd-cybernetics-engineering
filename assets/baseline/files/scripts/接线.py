@@ -73,6 +73,21 @@ def exit_criteria_text(risk: str) -> str:
     )
 
 
+def layers_skeleton() -> Dict[str, Any]:
+    """分层统计骨架：只给槽位，不给数。
+
+    为什么不预填 0：`结构体检.py` 遇到 0 会判「用例数全为 0 → 数据不足」，但人看到 0
+    很容易以为「这层没有用例」，于是把「没填」读成「没有」，最后形状结论凭空变健康。
+    null 才是诚实的空——它逼着填数的人先想清楚这层的用例数从哪儿来。
+    """
+    return {"schema": 1,
+            "_note": "由 接线.py 生成。count/minutes/asserts 填实测值；取不到就保持 null，"
+                     "不要填 0（0 会被读成「这层没有用例」）。",
+            "unit": {"count": None, "minutes": None, "asserts": None},
+            "api": {"count": None, "minutes": None, "asserts": None},
+            "e2e": {"count": None, "minutes": None, "asserts": None}}
+
+
 def plan(project: Path, risk: str, mode: str) -> Dict[str, Any]:
     writes: List[Dict[str, str]] = []
     skip: List[Dict[str, str]] = []
@@ -86,6 +101,13 @@ def plan(project: Path, risk: str, mode: str) -> Dict[str, Any]:
     (skip if mj.exists() else writes).append(
         {"path": ".csiv/metrics.json",
          "why": "已存在，保留历史" if mj.exists() else "L2：建空档案，等 度量.py --write 填数"})
+
+    lj = project / ".csiv" / "layers.json"
+    (skip if lj.exists() else writes).append(
+        {"path": ".csiv/layers.json",
+         "why": "已存在，保留人工口径" if lj.exists()
+                else "L2 补充：建分层统计骨架（值为 null，等 CI 或人工填），"
+                     "巡检/失效诊断会自动读它判形状"})
 
     st = project / ".csiv" / "state.json"
     cur: Dict[str, Any] = {}
@@ -120,6 +142,9 @@ def apply_plan(p: Dict[str, Any]) -> List[str]:
             target.write_text(exit_criteria_text(p["risk"]), encoding="utf-8", newline="\n")
         elif w["path"].endswith("metrics.json"):
             target.write_text(json.dumps({"schema": 1, "history": []}, ensure_ascii=False, indent=2) + "\n",
+                              encoding="utf-8", newline="\n")
+        elif w["path"].endswith("layers.json"):
+            target.write_text(json.dumps(layers_skeleton(), ensure_ascii=False, indent=2) + "\n",
                               encoding="utf-8", newline="\n")
         elif w["path"].endswith("state.json"):
             st = dict(p["stateMerge"])
