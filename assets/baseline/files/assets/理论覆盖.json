@@ -508,6 +508,20 @@
       "cases": [
         "IDE-002"
       ]
+    },
+    {
+      "id": "FLAKY",
+      "kind": "度量",
+      "title": "flaky 率采集：多份 junit 给用例级 f，命令级只给下界",
+      "impl": [
+        "scripts/采集.py"
+      ],
+      "cases": [
+        "COL-001",
+        "COL-002",
+        "COL-003",
+        "COL-004"
+      ]
     }
   ]
 }

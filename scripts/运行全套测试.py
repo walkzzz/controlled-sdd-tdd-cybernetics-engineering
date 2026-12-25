@@ -2638,6 +2638,93 @@ def test_close_bridge():
         expected='两边 closed + τ 有值', actual=str(tau.get('tau')))
 
 
+def test_flaky_collect():
+    """COL-001..003：f 只能「重跑」出来，且必须区分「忽红忽绿」与「一直红」。
+
+    这是缺口清单里「未实现」的一条：`度量.py` 接受 f 入参，但没有任何采集器，
+    所以 f 一直是人工填。补上采集器时最容易犯的错是把「一直失败的用例」也算噪声——
+    那会让 f 虚高，逼人去隔离真正要修的用例；另一个错是把「命令级退出码不一致」
+    直接当用例级 f 填进 S(t)，等于用一个下界冒充真值。
+    """
+    cj = SKILL / 'scripts' / '采集.py'
+
+    def _xml(path, rows):
+        body = ['<?xml version="1.0"?><testsuites><testsuite name="s">']
+        for cls, name, st in rows:
+            if st == 'pass':
+                body.append('<testcase classname="%s" name="%s"/>' % (cls, name))
+            elif st == 'fail':
+                body.append('<testcase classname="%s" name="%s"><failure message="x"/></testcase>'
+                            % (cls, name))
+            else:
+                body.append('<testcase classname="%s" name="%s"><skipped/></testcase>' % (cls, name))
+        body.append('</testsuite></testsuites>')
+        path.write_text('\n'.join(body), encoding='utf-8', newline='\n')
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'runs').mkdir()
+        _xml(p / 'runs' / 'run1.xml', [('T', 'A', 'pass'), ('T', 'B', 'pass'),
+                                       ('T', 'C', 'fail'), ('T', 'D', 'skip')])
+        _xml(p / 'runs' / 'run2.xml', [('T', 'A', 'pass'), ('T', 'B', 'fail'),
+                                       ('T', 'C', 'fail'), ('T', 'D', 'skip')])
+        _xml(p / 'runs' / 'run3.xml', [('T', 'A', 'pass'), ('T', 'B', 'pass'),
+                                       ('T', 'C', 'fail'), ('T', 'D', 'skip')])
+        r = run(f'{PY} {q(cj)} {q(p)} --junit "runs/run*.xml"')
+        o = json.loads(r['stdout'])
+    rec('COL-001', '采集', '用例级 f：只有「忽红忽绿」进分子，一直红与 skip 都不算；超阈退 3',
+        r['exit_code'] == 3 and o.get('f') == 0.3333 and o.get('flaky') == ['T::B']
+        and o.get('alwaysFail') == ['T::C'] and o.get('total') == 3
+        and o.get('overThreshold') is True and o.get('action'),
+        {'f': o.get('f'), 'flaky': o.get('flaky'), 'alwaysFail': o.get('alwaysFail'),
+         'total': o.get('total'), 'over': o.get('overThreshold')},
+        expected='f=0.3333 / flaky=[T::B] / alwaysFail=[T::C] / exit 3',
+        actual=str(o.get('f')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        flag = p / 'flip.py'
+        flag.write_text(
+            'import sys, pathlib\n'
+            'f = pathlib.Path(__file__).with_name("n.txt")\n'
+            'n = int(f.read_text()) if f.exists() else 0\n'
+            'f.write_text(str(n + 1))\n'
+            'sys.exit(1 if n == 1 else 0)\n', encoding='utf-8', newline='\n')
+        cmd = f'{sys.executable} flip.py'   # 故意不给路径加引号：解释器路径里带空格
+        r = run(f'{PY} {q(cj)} {q(p)} --cmd {q(cmd)} --repeat 3')
+        o = json.loads(r['stdout'])
+    rec('COL-002', '采集', '命令级下界：fCmd 给不一致率、f 留空，且带空格的可执行路径要能跑起来',
+        r['exit_code'] == 0 and o.get('f') is None and o.get('fCmd') == 0.3333
+        and o.get('codes') == [0, 1, 0] and (o.get('resolvedCmd') or '').count('"') == 2,
+        {'f': o.get('f'), 'fCmd': o.get('fCmd'), 'codes': o.get('codes'),
+         'resolved': o.get('resolvedCmd'), 'median': o.get('durationMedian')},
+        expected='f=null / fCmd=0.3333 / codes=[0,1,0] / 路径已加引号',
+        actual=str(o.get('fCmd')))
+
+    # 「命令根本没跑起来」也必须被抓住：三次全 exit 1 时 fCmd=0，读起来像「没有噪声」。
+    # 实测过一次——路径被空格切断，0.03 秒退出三次，报告是绿的。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = run(f'{PY} {q(cj)} {q(p)} --cmd {q("no-such-exe-xyz --flag")} --repeat 3')
+        o = json.loads(r['stdout'])
+    rec('COL-004', '采集', '全部轮次失败时判 all-runs-failed 退 3，不把 fCmd=0 当健康',
+        r['exit_code'] == 3 and o.get('status') == 'all-runs-failed'
+        and o.get('overThreshold') is None and 'fCmd=0 不代表健康' in (o.get('action') or ''),
+        {'status': o.get('status'), 'codes': o.get('codes'), 'action': o.get('action')},
+        expected='exit 3 / all-runs-failed', actual=str(o.get('status')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _xml(p / 'only.xml', [('T', 'A', 'pass')])
+        r = run(f'{PY} {q(cj)} {q(p)} --junit "only.xml"')
+        o = json.loads(r['stdout'])
+    rec('COL-003', '采集', '只有一份报告时判「不可测」（flaky 定义要求至少两轮），退出 2',
+        r['exit_code'] == 2 and o.get('status') == 'insufficient-data'
+        and '2 次' in (o.get('reason') or '') and 'f' not in o,
+        {'status': o.get('status'), 'reason': o.get('reason')},
+        expected='exit 2 / insufficient-data', actual=str(r['exit_code']))
+
+
 def test_import_shadow():
     """IDE-002：函数内重复导入一个模块级已导入的名字，会在该函数里「遮蔽」它。
 
@@ -2714,6 +2801,7 @@ def main():
     test_patrol_laws()
     test_close_bridge()
     test_license_terms()
+    test_flaky_collect()
     test_import_shadow()
     test_line_endings()
     test_retro_close()
