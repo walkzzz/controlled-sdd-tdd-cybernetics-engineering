@@ -1236,8 +1236,21 @@ def main() -> int:
                         res.update(bump_then_publish(skill_root, project_root, local,
                                                      args.auto_bump, args.dry_run, args.skip_suite))
                 else:
-                    res.update(action="publish", status="not-needed",
-                               reason="本地版本不高于远端；需先递增 version 或使用 --auto-bump")
+                    # 本地版本号 == 远端、但本机回执里没有这个号：不是自己发的，是**别人占了这个号**。
+                    # 2026-12-25 实测：同一 skill 被两条线路各自升到 1.28.0（内容互不相交），
+                    # 本地 publish 只报一句 not-needed（「本地不高于远端」），读者会读成
+                    # 「已经发过了」，实际自己这份根本发不出去，而且差一点用升版把对方的线抹掉。
+                    # 判据：回执里有没有这个版本的 versionId —— 有才是「我发的」。
+                    if local == remote and not receipt_matches(load_receipt(), local, local_meta):
+                        res.update(action="publish", status="version-taken",
+                                   version=ver_str(local), remote=ver_str(remote),
+                                   reason="远端同号版本已有内容，但本机回执里没有该版本的 versionId："
+                                          "这个号不是自己发的（跨机器撞号）。不要改号重发覆盖别人的线；"
+                                          "先 skillhub install --force 到临时目录逐文件比对，"
+                                          "取并集后升版再发。")
+                    else:
+                        res.update(action="publish", status="not-needed",
+                                   reason="本地版本不高于远端；需先递增 version 或使用 --auto-bump")
             else:
                 rcpt = None if args.force_publish else load_receipt()
                 if receipt_matches(rcpt, local, local_meta):

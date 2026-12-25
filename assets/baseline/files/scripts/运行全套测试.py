@@ -1515,6 +1515,35 @@ def test_version_exists_triage():
         expected='already-published / same-version-different-content / failed(升版) / 非409 不介入',
         actual=f"{mine['status']}/{other['status']}/{older['status']}/{net['status']}")
 
+    # PUB-008：本地号 == 远端号、但回执里没这个号 —— 必须说「号被别人占了」，不能说「不用发」。
+    # 2026-12-25 实测：两条线路各自升到 1.28.0，publish 只报 not-needed（「本地不高于远端」），
+    # 读起来像「已经发过了」，实际这份永远发不出去；照 not-needed 的字面意思加 --force 重发，
+    # 又会 409；直接改号覆盖则把对方的线抹掉。所以必须有一个能区分的状态。
+    with tempfile.TemporaryDirectory() as d:
+        def _pub(receipt_body):
+            rc = Path(d) / 'rc.json'
+            rc.write_text(json.dumps(receipt_body, ensure_ascii=False), encoding='utf-8')
+            return run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode publish --dry-run '
+                       f'--remote-version {_meta_version()} --skill-root {q(SKILL)}',
+                       env={'CSIV_RECEIPT_FILE': str(rc)})
+        mine_rc = {'@user_c9c99682/controlled-sdd-tdd-cybernetics-engineering':
+                   {'version': _meta_version(), 'versionId': 999001,
+                    'contentFingerprint': 'a' * 64}}
+        other_rc = {'@user_c9c99682/controlled-sdd-tdd-cybernetics-engineering':
+                    {'version': '0.0.1', 'versionId': 999002, 'contentFingerprint': 'b' * 64}}
+        r_mine = _pub(mine_rc)
+        r_other = _pub(other_rc)
+    o_mine = json.loads(r_mine['stdout']) if r_mine['stdout'].strip().startswith('{') else {}
+    o_other = json.loads(r_other['stdout']) if r_other['stdout'].strip().startswith('{') else {}
+    rec('PUB-008', '发布', '同号但回执无此号 -> version-taken（不是 not-needed，不许改号覆盖）',
+        o_mine.get('status') == 'not-needed'
+        and o_other.get('status') == 'version-taken'
+        and '并集' in (o_other.get('reason') or ''),
+        {'mine': o_mine.get('status'), 'other': o_other.get('status'),
+         'reason': (o_other.get('reason') or '')[:60]},
+        expected='我发的 -> not-needed；号被占 -> version-taken 且提示取并集升版',
+        actual=f"{o_mine.get('status')}/{o_other.get('status')}")
+
 
 def _numbering_errors(text: str) -> tuple:
     """有序列表编号连续性检查（返回 (检查项数, 异常描述列表)）。"""

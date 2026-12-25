@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.28.1
+  version: 1.28.2
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.28.1
+version: 1.28.2
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -48,6 +48,7 @@ version: 1.28.1
    - `status=published-unconfirmed`（假失败）：第 1 次网络断、重试撞 `409 VERSION_EXISTS`，而远端版本已等于目标版本 —— 平台其实收下了，只是响应丢了。**不要改号重发**（那会凭空造出一个空转版本），改用 `--mode audit` 与 `skillhub install --force` 逐文件核对内容。
    - `status=already-published`：撞 409，但回执里同号同内容指纹 —— 远端那份就是本机这份，只是响应/索引没回来。**不要重发，也不要为了「让索引看起来对」而升空号**。
    - `status=same-version-different-content`（撞 409 且回执同号异指纹）：号被别的内容占了，先确认哪边是现行版本再升版，不要覆盖重发。
+   - **`status=version-taken`（没撞 409 就已经是撞号）**：本地版本号 == 远端，但回执里**没有**这个版本的 `versionId` —— 说明这个号是别人发的（另一台机器/另一条线各自升到了同一个号，实测 2026-12-25）。此时**别把 `not-needed` 读成「已经发过了」**：`not-needed` 有两种处境，只有回执里有该 `versionId` 才是「我发过」。处置顺序：`skillhub install --force` 到**临时目录**逐文件比对 → 把对方多出来的文件并回本地（取并集，不覆盖）→ 升版发布。**版本号申报表（`csiv_version_claims.json`）只在同一台机器上互斥，跨机器不是锁**，别拿它当分布式锁用。
    - 索引非单调（2026-12-25 实测：1.4.33 发布成功后索引一度回落到 1.4.27）：`remote_index` 只作参考，**「发过没有」以回执为准**，不要因索引落后而重发同号。
    - 代价记录（2026-12-25）：`400 不允许的文件类型: LICENSE` 当时落在与网络失败同一个 `status: failed` 上，我按网络问题重试了一次，白等一轮；把两类混在一起，等于让「改了才能过」和「再等一下就好」共用同一个处置动作。
    - **失败证据沉淀**：每次真失败把签名（类别 + 码 + 首行去数字/路径）追加到 `~/.skillhub/csiv_publish_failures.jsonl`（`CSIV_FAILURE_LOG` 可覆盖），结果里带 `failure_signature` / `failure_seen`；同一签名累计 ≥2 次时给 `recurring_failure.suggest` —— 要求把它固化成 `classify_publish_failure` 的规则，而不是每次靠人读 `detail`。落盘放在 `~/.skillhub` 而非技能目录，因为多会话共用同一技能目录，只有那里才是同一份历史。
