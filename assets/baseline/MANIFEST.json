@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-25T09:31:09Z",
+  "generated": "2026-12-25T09:37:37Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -20,6 +20,7 @@
     "references/templates.md": "312fa2e0f35e1be2d48c8c7898d07bd7693508ddf438a0723aa618017bbb4056",
     "references/workflow.md": "f30bbbdc0186d68c0b3934f5bb8991c81c4284e5e4b00cd30e07388bc5cee1f8",
     "references/经验库.md": "cd7e171f83de9f3380d890dc73832f52adef9c8fe6b51111a892dd401e278656",
+    "references/缺口清单.md": "53dce8d8d63226ce6bd3273e87bfdfa37b5a2eeb02615c8da8519433792bba3e",
     "scripts/check_state_commands.py": "9e1eef74d49a1c9d62f77289e0f8b4e16a5a4d4b4c37971c34e36c4a94ad435d",
     "scripts/check_traceability.py": "29cae4a4f69a574e7282626f869247bfcda3e0b9ec11be7697ca07a41677b11f",
     "scripts/collect_evidence.sh": "4e2cc1fda90754913a369dd7a84a0bf055d317fe3e06a01561a5b4358813c1c3",
@@ -38,14 +39,14 @@
     "scripts/成熟度.py": "967085ca33c8b6a2e9d2621dd86256e5f38dc38c7a8ba09bfb684357e2721f5d",
     "scripts/换行归一.py": "b634f56e2ee4f2bfc5bf6a33ae9675428abd4dcc6ee2a1ad338bf2ca0240b15c",
     "scripts/接线.py": "cec51e1694b83887f5cd747023cda8079cc1ed7b89c168e6d8d89c7c91fc189f",
-    "scripts/理论覆盖.py": "492e997a4592bc5663f5bd720861778b558552d2ea6b1e9078a77673ee7803ab",
+    "scripts/理论覆盖.py": "3a435cbf30a207a9445dea392c0ee16a05f4b14953c1550d52f259335ab1f329",
     "scripts/结构体检.py": "b571d88c44ceafc2791836745d964425020106f870a397d26817d5f3fa88640e",
     "scripts/自愈.py": "5dfae084b0ac3327323e3331b251f72f6ea19c3f7d86d71f97add4f1382e48a6",
     "scripts/自我迭代.py": "8bd2bd703ff01d5808bf98691fba9c1e188953ad54206b47e5af58aa936d62a1",
     "scripts/补字段.py": "2b7ae1af1b038418067c2c275c80210e2ccd10650a1db3b47893643a60fd8974",
     "scripts/记录问题.py": "c3af785008517a7f75a038354aafc4596f13a162ba0a504cdabb29dfc62b793f",
-    "scripts/运行全套测试.py": "87f1e2fadbc617c45ecdb0a95b0174542fbffc28f769e31eb04e231b43d5190e",
-    "SKILL.md": "6e4db1e01e1ccbe051f216473ab882d3679a7bd98f9ced5a1f448235d9e9a3c2",
-    "变更记录.md": "357bca2325dbc92d89e2809154242369b6f28b43c51e36058bb99e47b056aa00"
+    "scripts/运行全套测试.py": "01537978523b97807426ef0d5bc8c029105281c384bc7dcf32f142bbb325e69d",
+    "SKILL.md": "1496b4f0b4bb205f56e9e228fd9be872ecb462a57f4d8582b4f4369e0f214033",
+    "变更记录.md": "ab0611efb7ca4c668d34cad3326ddecbdcbc9131f40276f5a79657468a446cdf"
   }
 }

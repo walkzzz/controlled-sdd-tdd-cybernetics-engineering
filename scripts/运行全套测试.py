@@ -2463,6 +2463,19 @@ def test_theory_coverage():
         {'uncovered': o2['uncovered'], 'dangling': o2['danglingCases']},
         expected='X1/X2 未覆盖、NOPE-999 悬空', actual=str(o2['uncovered']))
 
+    # 36/36 很容易被读成「理论全实现了」。缺口清单必须同时被统计出来，
+    # 否则覆盖报告比不报还危险：它让人放心。
+    gaps_md = SKILL / 'references' / '缺口清单.md'
+    kg = out.get('knownGaps') or {}
+    body = gaps_md.read_text(encoding='utf-8') if gaps_md.exists() else ''
+    rows = [l for l in body.splitlines() if l.strip().startswith('|') and '---' not in l
+            and '现状与证据' not in l and '理论依据' not in l]
+    rec('COV-003', '理论覆盖', '缺口清单被统计进覆盖报告，且每条都有补齐条件',
+        kg.get('present') is True and kg.get('rows') == len(rows) and kg.get('rows', 0) >= 10
+        and all(l.rstrip().rstrip('|').split('|')[-1].strip() for l in rows),
+        {'rows': kg.get('rows'), 'mdRows': len(rows)},
+        expected='缺口行数与清单一致且每条有补齐条件', actual=str(kg.get('rows')))
+
     # AUD-7 是「覆盖结果接进发布审计」的那一段。分支没被走过就等于没接：
     # 给审计喂一份含未钉住项的矩阵，它必须 audit-fail 并点名 AUD-7。
     with tempfile.TemporaryDirectory() as d:

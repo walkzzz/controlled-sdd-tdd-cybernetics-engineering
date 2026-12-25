@@ -68,17 +68,46 @@ def audit(matrix: Dict[str, Any], results: Dict[str, Any], root: Path) -> Dict[s
         out.append({"id": it.get("id"), "kind": it.get("kind"), "title": it.get("title"),
                     "status": status, "cases": states, "missingImpl": missing_impl})
     uncovered = [r["id"] for r in out if r["status"] != "covered"]
+    gaps = _gaps(root / "references" / "缺口清单.md")
     return {"items": out, "total": len(out),
             "covered": len(out) - len(uncovered), "uncovered": uncovered,
             "danglingCases": sorted(set(dangling)),
+            "knownGaps": gaps,
             "resultsSource": str(results.get("_source") or ""),
             "resultsTotal": results.get("total"), "resultsPassed": results.get("passed"),
             "ok": not uncovered and not set(dangling)}
 
 
+def _gaps(path: Path) -> Dict[str, Any]:
+    """数一数缺口清单里登记了多少条——覆盖率高不等于理论全落地。
+
+    覆盖 36/36 只说明「已落地的那部分都有用例钉住」。若不同时报出还有多少条
+    明确没落地，读者会把 36/36 读成「理论全实现了」。这是本函数存在的唯一理由。
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return {"present": False, "rows": 0, "note": "没有 references/缺口清单.md"}
+    rows = 0
+    for line in text.splitlines():
+        s = line.strip()
+        # 只数表格数据行：以 | 开头、不是表头分隔、且不是表头本身
+        if s.startswith("|") and "---" not in s and "项" not in s.split("|")[1]:
+            if len([c for c in s.split("|")[1:-1] if c.strip()]) >= 3:
+                rows += 1
+    return {"present": True, "rows": rows}
+
+
 def render(r: Dict[str, Any]) -> str:
     L = ["理论覆盖：%d/%d 项有用例钉住（回归 %s/%s）"
          % (r["covered"], r["total"], r["resultsPassed"], r["resultsTotal"]), ""]
+    kg = r.get("knownGaps") or {}
+    if kg.get("present"):
+        L.append("另有 %d 条已登记缺口（`references/缺口清单.md`）——覆盖率高不等于理论全落地。" % kg["rows"])
+    else:
+        L.append("注意：没有缺口清单（%s），「全项覆盖」可能被读成「理论全实现」。"
+                 % (kg.get("note") or "文件缺失"))
+    L.append("")
     L.append("| 理论项 | 名称 | 钉住用例 | 状态 |")
     L.append("|---|---|---|---|")
     for it in r["items"]:

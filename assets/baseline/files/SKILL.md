@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.19.0
+  version: 1.20.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.19.0
+version: 1.20.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -167,6 +167,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 - 需要工件模板 → `references/templates.md`
 - 做自评或成熟度评估 → `references/maturity-and-evals.md`
 - **要公理、定律、阈值口径、H 公式与失控诊断 → `references/system-theory.md`（理论基线，脚本是它的执行器）**
+- **想知道「还有多少理论没落地」→ `references/缺口清单.md`（12 条已登记：本机不可测 / 未实现 / 待拍板，每条带补齐条件）**
 
 ## 九、理论内核（测试系统理论，随 Skill 分发）
 
