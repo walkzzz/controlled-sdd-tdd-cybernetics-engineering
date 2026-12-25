@@ -1825,6 +1825,57 @@ def test_structure_and_wiring():
         expected='exit 4 / 未写盘', actual=f"{r['exit_code']}/{st_exists}")
 
 
+def test_patrol():
+    """PAT-001..003：外环巡检必须把四层证据汇成一份周报，且不许把「不可测」写成「健康」。
+
+    理论 §4 的稳定条件是 T_in ≪ T_out：外环不定时跑，复盘就靠记忆。三条用例分别钉住
+    健康周报（含附录 B.2 五问）、预警周报（H 低 + 结构倒挂同时出现在偏差里）、
+    无数据周报（判不可测、退出 3，绝不宣称健康）。
+    """
+    pt = SKILL / 'scripts' / '巡检.py'
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _m4_project(p, H=0.22, mode='alarm')
+        (p / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n- tfb ≤ 10 分钟\n", encoding='utf-8', newline='\n')
+        layers = p / 'layers.json'
+        layers.write_text(json.dumps({"unit": {"count": 320, "minutes": 4, "asserts": 960},
+                                      "api": {"count": 70, "minutes": 10, "asserts": 210},
+                                      "e2e": {"count": 20, "minutes": 40, "asserts": 60}}),
+                          encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(pt)} {q(p)} --risk internal --layers {q(layers)}')
+        rep = (p / '.csiv' / '周报.md').read_text(encoding='utf-8')
+    rec('PAT-001', '巡检', '健康周报：结论「健康」、五问齐全、写到 .csiv/周报.md',
+        r['exit_code'] == 0 and '"verdict": "ok"' in r['stdout']
+        and rep.count('（自动）') + rep.count('（需人工）') == 5
+        and '本周五问' in rep and '闭环增值' in rep,
+        {'exit': r['exit_code'], 'stdout': r['stdout'][:200],
+         'has5': rep.count('（自动）') + rep.count('（需人工）')},
+        expected='exit 0 / ok / 五问 5 条', actual=f"{r['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _m4_project(p, H=0.05, mode='alarm')
+        (p / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n", encoding='utf-8', newline='\n')
+        layers = p / 'layers.json'
+        layers.write_text(json.dumps({"unit": {"count": 30, "minutes": 3, "asserts": 20},
+                                      "api": {"count": 40, "minutes": 15, "asserts": 40},
+                                      "e2e": {"count": 90, "minutes": 180, "asserts": 60}}),
+                          encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(pt)} {q(p)} --risk b2b --layers {q(layers)} --print')
+    rec('PAT-002', '巡检', '预警周报：H 偏低与结构倒挂同时进「已识别的偏差」，退出 3',
+        r['exit_code'] == 3 and 'H 低于预警线' in r['stdout'] and '结构存疑' in r['stdout']
+        and '定律 4' not in r['stdout'].split('已识别的偏差')[0],
+        {'exit': r['exit_code'], 'head': r['stdout'][:260]},
+        expected='exit 3 / 两条偏差', actual=str(r['exit_code']))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = run(f'{PY} {q(pt)} {q(p)} --print')
+    rec('PAT-003', '巡检', '无数据时判「不可测」退出 3，不给出健康结论、不填 0',
+        r['exit_code'] == 3 and '不可测' in r['stdout'] and 'H 不可测' not in r['stdout'].replace('不可测', '不可测')
+        and ('H：—' in r['stdout'] or 'H：—（' in r['stdout']) and '0.0' not in r['stdout'].split('健康度 H')[1][:40],
+        {'exit': r['exit_code'], 'head': r['stdout'][:300]},
+        expected='exit 3 / 不可测 / H 为 — 而非 0', actual=str(r['exit_code']))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1847,6 +1898,7 @@ def main():
     test_maturity_gate_fit()
     test_metrics_gate()
     test_structure_and_wiring()
+    test_patrol()
     test_license_terms()
     test_line_endings()
     test_retro_close()
