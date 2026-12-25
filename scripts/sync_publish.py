@@ -304,29 +304,88 @@ def save_receipt(published: Dict[str, Any], published_at: Any,
     RECEIPT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
+def _namespace() -> str:
+    """【中】从 SLUG 取命名空间：`@user_xxx/slug` -> `user_xxx`。"""
+    return SLUG.split("/", 1)[0].lstrip("@")
+
+
+def parse_detail_payload(text: str) -> Tuple[Optional[Tuple[int, int, int]], str]:
+    """【中】解析技能详情接口返回体，取 latestVersion.version。
+
+    平台详情接口只给版本号、**不给 versionId**（已知限制），拿它判断「远端到底是哪一版」够用。
+    """
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None, "详情接口返回非 JSON"
+    latest = (data or {}).get("latestVersion") or {}
+    v = parse_version(str(latest.get("version", "")).strip())
+    if not v:
+        return None, "详情接口无 latestVersion.version"
+    return v, "api 详情"
+
+
+def remote_version_api(timeout: int = 25) -> Tuple[Optional[Tuple[int, int, int]], str]:
+    """【中】用 HTTP 详情接口查远端版本（CLI search 失败时的回落路径）。
+
+    为什么必须有回落：2026-12-25 实测 `--mode check` 报 `status: offline, remote: null`
+    （`skillhub search` 那次请求失败），几分钟后 `--mode publish` 就用同一条 search
+    读到了远端 1.4.23。把「一次请求失败」当成「远端没有这个技能」是错的：
+    load 阶段的 `--mode auto` 会因此判成「有未发布改动」，做出多余发布。
+    """
+    import urllib.request
+
+    url = "https://api.skillhub.cn/api/v1/skills/%s?namespace=%s" % (PUBLIC_SLUG, _namespace())
+    req = urllib.request.Request(url, headers={"User-Agent": "csiv-sync-publish"})
+    cred = Path.home() / ".skillhub" / "credentials.json"
+    try:
+        if cred.exists():
+            tok = (json.loads(cred.read_text(encoding="utf-8")) or {}).get("token")
+            if tok:
+                req.add_header("Authorization", "Bearer %s" % tok)
+    except Exception:
+        pass
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return parse_detail_payload(resp.read().decode("utf-8", "replace"))
+    except Exception as e:
+        return None, "详情接口失败: %s" % str(e)[:160]
+
+
 def remote_version(override: Optional[str] = None, timeout: int = 40) -> Tuple[Optional[Tuple[int, int, int]], str]:
-    """【中】查询 SkillHub 远端版本；override 供离线/模拟测试；失败返回 (None, 原因)。"""
+    """【中】查询 SkillHub 远端版本；override 供离线/模拟测试；失败返回 (None, 原因)。
+
+    v1.4.25：CLI search 失败或没命中时回落到 HTTP 详情接口，避免把网络抖动
+    误判成「远端不存在」（实测 check 报 offline、紧接着 publish 就读到 1.4.23）。
+    """
     if override:
         v = parse_version(override)
         return (v, "override") if v else (None, "invalid override: %s" % override)
-    if not SKILLHUB_CLI.exists() and not Path(SKILLHUB).exists() and not shutil.which("skillhub"):
-        return None, "skillhub CLI 缺失"
-    rc, out, err = run(cli(["search", PUBLIC_SLUG, "--json"]), timeout=timeout)
-    if rc != 0:
-        return None, "skillhub search rc=%d: %s" % (rc, (err or out).strip()[:200])
-    for line in out.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            data = json.loads(line)
-        except ValueError:
-            continue
-        for item in data.get("results", []):
-            if item.get("slug") == SLUG or item.get("publicSlug") == PUBLIC_SLUG:
-                v = parse_version(str(item.get("version", "")))
-                return (v, "skillhub search") if v else (None, "远端版本不可解析")
-    return None, "远端未找到 %s" % SLUG
+    reason = ""
+    if SKILLHUB_CLI.exists() or Path(SKILLHUB).exists() or shutil.which("skillhub"):
+        rc, out, err = run(cli(["search", PUBLIC_SLUG, "--json"]), timeout=timeout)
+        if rc != 0:
+            reason = "skillhub search rc=%d: %s" % (rc, (err or out).strip()[:160])
+        else:
+            for line in out.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    continue
+                for item in data.get("results", []):
+                    if item.get("slug") == SLUG or item.get("publicSlug") == PUBLIC_SLUG:
+                        v = parse_version(str(item.get("version", "")))
+                        return (v, "skillhub search") if v else (None, "远端版本不可解析")
+            reason = "search 未命中 %s" % PUBLIC_SLUG
+    else:
+        reason = "skillhub CLI 缺失"
+    v, api_reason = remote_version_api()
+    if v:
+        return v, api_reason
+    return None, "%s；回落详情接口也失败：%s" % (reason, api_reason)
 
 
 def doctor_check(skill_root: Path, project_root: Path, heal: bool = True) -> Tuple[bool, str]:

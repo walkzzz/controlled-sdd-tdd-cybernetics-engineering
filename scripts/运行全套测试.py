@@ -1121,6 +1121,51 @@ def _utf8_stdio():
             pass
 
 
+def test_remote_fallback():
+    """REL-011：CLI search 失败时必须回落到详情接口，而不是宣布「远端不存在」。
+
+    2026-12-25 实测：`--mode check` 报 `status: offline, remote: null`
+    （`skillhub search` 那一次请求失败，stderr 只有 `⚠️ community: search request failed`），
+    几分钟后 `--mode publish` 用同一条 search 读到远端 1.4.23 并正常发布。
+    也就是说「一次查询失败」被当成了「远端没有这个技能」——
+    load 阶段的 `--mode auto` 会据此判成「有未发布改动」，做出多余发布甚至同号冲突。
+    """
+    spec = importlib.util.spec_from_file_location("csiv_sp_rel11", SKILL / 'scripts/sync_publish.py')
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+
+    good, how = sp.parse_detail_payload('{"latestVersion": {"version": "1.4.23"}}')
+    bad, _ = sp.parse_detail_payload('not json')
+    empty, _ = sp.parse_detail_payload('{"latestVersion": {}}')
+    parses = good == (1, 4, 23) and how == 'api 详情' and bad is None and empty is None
+
+    # 把 search 打成失败、把详情接口打成成功，验证回落真的发生
+    real_run, real_api = sp.run, sp.remote_version_api
+    sp.run = lambda *a, **k: (1, '', 'search request failed')
+    sp.remote_version_api = lambda *a, **k: ((1, 4, 23), 'api 详情')
+    try:
+        v, src = sp.remote_version()
+        fell_back = v == (1, 4, 23) and src == 'api 详情'
+    finally:
+        sp.run, sp.remote_version_api = real_run, real_api
+
+    # 两条都失败时必须是 None（不许编造版本）
+    sp.run = lambda *a, **k: (1, '', 'boom')
+    sp.remote_version_api = lambda *a, **k: (None, '详情接口失败: boom')
+    try:
+        v2, src2 = sp.remote_version()
+        honest_none = v2 is None and 'boom' in src2
+    finally:
+        sp.run, sp.remote_version_api = real_run, real_api
+
+    rec('REL-011', '发布', 'CLI search 失败时回落详情接口；两条都失败才判未知',
+        parses and fell_back and honest_none,
+        {'parse_ok': parses, 'fallback_used': fell_back, 'honest_none': honest_none,
+         'reason_sample': src2[:80]},
+        expected='search 失败 -> 用 api 详情拿到 1.4.23；都失败 -> None 且带原因',
+        actual=f"parses={parses} fell_back={fell_back} honest_none={honest_none}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1132,6 +1177,7 @@ def main():
     test_release_audit()
     test_pack_hygiene()
     test_pack_hygiene_meta()
+    test_remote_fallback()
     test_line_endings()
     test_retro_close()
     test_exit_contract()
