@@ -32,6 +32,13 @@ jobs:
           bash --version | head -1
           uname -a || true
 
+      - name: 换行一致（LF）
+        shell: bash
+        run: |
+          # 基线按磁盘字节算哈希；CRLF/LF 混用会让同一内容在两个平台哈希不同，
+          # 表现为「代码没动却报 drift」。这一步先于基线检查，报错点更准。
+          python scripts/换行归一.py --check
+
       - name: 基线自洽（不联网）
         shell: bash
         run: |

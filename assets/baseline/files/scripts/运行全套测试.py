@@ -912,6 +912,8 @@ def test_pack_hygiene():
     (root / '.git' / 'config').write_text('[core]\n', encoding='utf-8')
     (root / '.git' / 'objects' / 'deadbeef').write_bytes(b'\x00' * 2048)
     (root / '.gitignore').write_text('x\n', encoding='utf-8')
+    (root / '.github' / 'workflows').mkdir(parents=True, exist_ok=True)
+    (root / '.github' / 'workflows' / 'ci.yml').write_text('on: push\n', encoding='utf-8')
 
     expect_files = [skill_md, ref] + [root / s for s in
                                       ['scripts/doctor.sh', 'scripts/自愈.py', 'scripts/sync_publish.py',
@@ -923,7 +925,8 @@ def test_pack_hygiene():
     ok = (n == expect_n and b == expect_bytes
           and sp.pkg_excluded(Path('.git/config'))
           and sp.pkg_excluded(Path('.git/objects/deadbeef'))
-          and sp.pkg_excluded(Path('.gitignore')))
+          and sp.pkg_excluded(Path('.gitignore'))
+          and sp.pkg_excluded(Path('.github/workflows/ci.yml')))
     rec('PKG-001', '发布', '`.git` 与仓库元数据不进包（指纹只算技能内容）', ok,
         {'files': n, 'bytes': b, 'expect_files': expect_n, 'expect_bytes': expect_bytes,
          'git_excluded': sp.pkg_excluded(Path('.git/config'))},
@@ -945,6 +948,58 @@ def test_pack_hygiene():
     shutil.rmtree(d, ignore_errors=True)
 
 
+def test_pack_hygiene_meta():
+    """PKG-003：仓库元数据既不能进基线，也不能靠「只看首段」蒙混过关。
+
+    2026-12-25 GitHub Actions 第一次跑起来的真实故障：基线把 `.github/workflows/ci.yml`
+    收进跟踪，snapshot 又把它复制进 `assets/baseline/files/`；打包排除只判首段
+    `rel.parts[0] == ".github"`，于是基线副本里那份 ci.yml 首段是 `assets`，
+    被指纹算进去（69 文件）而 zip 按名字排除（68 条目）——
+    REL-005 报 REL_FP_BAD、REL-009 报指纹对不上，两条同时红。
+    """
+    with tempfile.TemporaryDirectory() as d:
+        spec = importlib.util.spec_from_file_location("csiv_sp_pkg3", SKILL / 'scripts/sync_publish.py')
+        sp = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sp)
+        root = Path(d) / 'sk'
+        for sub in ['scripts', 'references', 'assets/baseline', '.github/workflows', '.githooks',
+                    'assets/baseline/files/.github/workflows']:
+            (root / sub).mkdir(parents=True, exist_ok=True)
+        (root / 'SKILL.md').write_text('---\nname: x\nversion: 1.0.0\n---\n', encoding='utf-8')
+        (root / 'references/a.md').write_text('x', encoding='utf-8')
+        for stub in ['scripts/heal.sh', 'scripts/doctor.sh', 'scripts/自愈.py',
+                     'scripts/sync_publish.py', 'assets/baseline/MANIFEST.json']:
+            (root / stub).write_text('', encoding='utf-8')
+        (root / '.github/workflows/ci.yml').write_text('on: push\n', encoding='utf-8')
+        (root / '.githooks/pre-commit').write_text('#!/bin/sh\n', encoding='utf-8')
+        nested = Path('assets/baseline/files/.github/workflows/ci.yml')
+        (root / nested).write_text('on: push\n', encoding='utf-8')
+
+        fp, n, b = sp.content_fingerprint(root)
+        nested_excluded = sp.pkg_excluded(nested) and sp.pkg_excluded(Path('.githooks/pre-commit'))
+        zpath = Path(d) / 'out3.zip'
+        ok_pack, info = sp.stage_and_pack(root, zpath)
+        names = zipfile.ZipFile(zpath).namelist() if ok_pack else []
+        no_meta = not any('.github' in nm or '.githooks' in nm or '.git' in nm for nm in names)
+
+        hspec = importlib.util.spec_from_file_location("csiv_heal_pkg3", SKILL / 'scripts/自愈.py')
+        hl = importlib.util.module_from_spec(hspec)
+        hspec.loader.exec_module(hl)
+        hl.ROOT = root
+        tracked = hl.tracked_files()
+        meta_tracked = [t for t in tracked if t.split('/')[0] in ('.github', '.githooks', '.git')]
+
+        ok = (nested_excluded and no_meta and ok_pack and info.get('fileCount') == n == len(names)
+              and not meta_tracked)
+        rec('PKG-003', '发布', '仓库元数据不进基线、嵌套同名目录按路径段排除（任意深度）', ok,
+            {'nested_excluded': nested_excluded, 'no_meta_in_zip': no_meta,
+             'files': n, 'zip_entries': len(names), 'fileCount': info.get('fileCount'),
+             'meta_tracked': meta_tracked[:5]},
+            expected='嵌套 .github/.githooks 不进包也不进基线，三者口径一致',
+            actual=f"nested_excluded={nested_excluded} meta_in_zip={not no_meta} "
+                   f"fp={n} zip={len(names)} tracked_meta={len(meta_tracked)}")
+
+
 def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -954,6 +1009,7 @@ def main():
     test_release_provenance()
     test_release_audit()
     test_pack_hygiene()
+    test_pack_hygiene_meta()
     test_retro_close()
     test_exit_contract()
     bases = test_scale(); test_state_machine(); test_concurrency(bases); test_compat_ci()

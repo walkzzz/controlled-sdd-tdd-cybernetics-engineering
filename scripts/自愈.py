@@ -41,7 +41,11 @@ STORE = BASE / "files"
 MANIFEST = BASE / "MANIFEST.json"
 
 TRACK_SUFFIX = {".sh", ".py", ".json", ".yml", ".yaml", ".md"}
-SKIP_DIRS = {"assets/baseline", "scripts/测试与证据"}
+SKIP_DIRS = {"assets/baseline", "scripts/测试与证据",
+             # 仓库元数据不是技能内容：纳入基线后会随基线副本被打进发布包，
+             # 且每次 CI/钩子改动都制造一次「伪漂移」（2026-12-25 实测：基线 34 文件里
+             # 混进 .github/workflows/ci.yml，打包 69 vs 68 条、指纹对不上）。
+             ".git", ".github", ".githooks", ".csiv", "skills_publish", "__pycache__"}
 BASH = shutil.which("bash")
 
 

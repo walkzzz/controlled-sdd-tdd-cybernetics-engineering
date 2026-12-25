@@ -173,8 +173,18 @@ def receipt_same_content(rcpt: Any, fingerprint: Optional[str]) -> Optional[bool
 
 
 _PKG_IGNORE_NAMES = ("__pycache__", "*.pyc", "*.heal.tmp", "skills_publish", ".csiv",
-                     ".git", ".gitignore", ".gitattributes", ".github")
+                     ".git", ".gitignore", ".gitattributes", ".github", ".githooks")
 _PKG_IGNORE_DIRS = ("scripts/测试与证据",)
+# 仓库元数据：**任意深度**都不进包。必须按路径段判定，不能只看首段——
+# 2026-12-25 实测：`assets/baseline/files/.github/workflows/ci.yml`（基线副本里的同名目录）
+# 首段是 `assets`，首段判断放它进包，而 shutil.ignore_patterns 按名字在任何深度排掉它，
+# 于是「指纹 69 文件 / zip 68 条目」两套口径打架，REL-005/REL-009 同时报错。
+_REPO_META_PARTS = {".git", ".github", ".githooks", ".csiv", "skills_publish", "__pycache__"}
+
+
+def _meta_in_parts(p: "Path") -> bool:
+    """【中】路径里是否出现仓库元数据目录段（任意深度）。"""
+    return any(part in _REPO_META_PARTS for part in p.parts)
 
 
 def pkg_excluded(rel: "Path") -> bool:
@@ -191,9 +201,7 @@ def pkg_excluded(rel: "Path") -> bool:
     posix = rel.as_posix()
     if any(posix == d or posix.startswith(d + "/") for d in _PKG_IGNORE_DIRS):
         return True
-    if ".git" in rel.parts or rel.name in (".gitignore", ".gitattributes"):
-        return True
-    if rel.parts and rel.parts[0] == ".github":
+    if _meta_in_parts(rel) or rel.name in (".gitignore", ".gitattributes"):
         return True
     if rel.name == "__pycache__" or rel.suffix in (".pyc",) or rel.name.endswith(".heal.tmp"):
         return True

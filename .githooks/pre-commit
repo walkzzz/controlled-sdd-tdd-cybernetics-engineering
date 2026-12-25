@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# 提交前守门：基线必须与工作区一致。
+# 事故来源（2026-12-25）：改了 scripts/ 与 references/ 却没重跑 snapshot 就提交，
+# 于是仓库里的 assets/baseline/MANIFEST.json 停留在旧内容 —— 本地 git status 是「干净」的，
+# GitHub Actions 第一次跑起来就报 drift 3 条。基线不同步，自愈就会把新脚本恢复成旧内容。
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [ ! -f scripts/heal.sh ]; then
+  echo "pre-commit: 未找到 scripts/heal.sh，跳过基线检查" >&2
+  exit 0
+fi
+
+set +e
+out=$(bash scripts/heal.sh verify 2>&1)
+rc=$?
+set -e
+
+if [ "$rc" -ne 0 ]; then
+  echo "$out" >&2
+  echo "" >&2
+  echo "pre-commit 拒绝提交：基线不一致（rc=$rc）。" >&2
+  echo "  修法：bash scripts/heal.sh snapshot --force && git add assets/baseline" >&2
+  echo "  若确属有意改动且有损坏文件，先 restore 再 snapshot，不要带病提交。" >&2
+  exit 1
+fi
+
+echo "pre-commit: 基线一致 -> $out"
