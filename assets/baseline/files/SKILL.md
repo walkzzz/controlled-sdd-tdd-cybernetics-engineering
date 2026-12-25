@@ -278,6 +278,8 @@ $b  = "C:\Program Files\Git\bin\bash.exe"
 - 自愈基线是随 Skill 一起分发的纯数据（`assets/baseline/files/`），**跨平台可用**：Windows / Git Bash 下同样能 `doctor.sh <项目根> --heal` 恢复缺失或损坏的脚本，不需要重装 Skill。仅当 `heal.sh` 明确报「基线里没有 / 副本缺失」时才重装。
 - `heal.sh` 自带解释器探测（`python3` → `python`），Windows 上只有 `python` 也能跑。
 - **回归用例必须自备夹具，不许读上一轮遗留的证据**：`scripts/测试与证据/结果.json` 是易变证据、不进包也不入库（`REL-009` 专钉），干净检出时它不存在。v1.28 前 COV/AUD 类用例直接读它，于是本机因为上一轮残留而全绿、CI 每次首跑必红——实测 2026-12-25 公开仓库 20 次运行 12 次 failure。现在这类用例要么用 `_results_fixture()`（本次已跑出的结果）要么用 `_green_results()`（矩阵用例全 PASS 的夹具，专供审计链），并通过 `CSIV_RESULTS_FILE` 指给 `sync_publish.py --mode audit`；`理论覆盖` 也移到整套测试**最后**跑。判断口径：**CI 首跑不绿 = 门禁不存在**，别把它当「外部环境噪声」。
+- **Windows 上 `cd` 不换盘**：cmd.exe 的 `cd "C:\…"` 在 D: 盘上返回 0 却不改当前盘，后续相对路径仍落在原目录。GitHub 的 windows runner 正是 TEMP 在 C:、工作区在 D:，实测一次拖红 12 条（`GATE-*`/`SCA-*`/`CON-001`/`IDE-001`），而本机同盘永远复现不了。所有 `cd X && …` 一律写 `cd /d X && …`（`运行全套测试.py` 的 `_win_cd_fix` 已统一改写，`ENV-003` 钉住）。
+- **退出码不许「没崩就算绿」**：`运行全套测试.py` 一度固定 `return 0`，于是 181/193 也显绿，问题被下一道审计抓到而读者以为回归是好的。现在 `passed == total` 才退 0。同理看任何门禁脚本，先确认它的 exit code 真的是「有没有失败」而不是「有没有跑完」。
 ### 8.1 PowerShell 环境（本机 Bash 工具缺位时）
 
 有些运行环境**没有 Bash 工具**（调用即报错），只有 PowerShell，此时按下面姿势执行，别把「工具缺位」误判成「门禁失败」：

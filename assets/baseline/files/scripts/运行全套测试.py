@@ -67,8 +67,26 @@ BASH = ensure_bash_on_path()
 
 RESULTS = []
 
+def _win_cd_fix(cmd):
+    """【高】Windows 上把开头的 `cd "X" && ...` 改成 `cd /d "X" && ...`。
+
+    2026-12-25 GitHub windows-latest 实测：runner 的 TEMP 在 C:，工作区在 D:，
+    而 cmd.exe 的 `cd` **不换盘**——`cd "C:\\Users\\RUNNER~1\\Temp\\xxx"` 返回 0，
+    当前盘却还在 D:，于是后面的相对路径全部落到脚本目录：GATE-*/SCA-*/CON-001/IDE-001
+    共 12 条集体 FAIL，而「cd 成功了」让现场看不出问题（本机 TEMP 与工作区都在 C:，
+    所以永远复现不了）。`cd /d` 是 cmd 里唯一会换盘的写法。
+    """
+    if os.name != "nt":
+        return cmd
+    m = re.match(r'^cd\s+("(?:[^"]+)"|\S+)\s*&&\s*', cmd)
+    if not m:
+        return cmd
+    return 'cd /d ' + m.group(1) + ' && ' + cmd[m.end():]
+
+
 def run(cmd, cwd=None, timeout=60, env=None):
     t = time.time()
+    cmd = _win_cd_fix(cmd)
     try:
         p = subprocess.run(cmd, shell=True, cwd=str(cwd or ROOT),
                            capture_output=True, text=True, timeout=timeout,
@@ -3359,6 +3377,18 @@ def test_bash_runtime():
         ok, {'bash': BASH, 'path_head': os.environ.get('PATH', '')[:120]},
         expected='BASH 含 Git，或非 Windows 时无需处理',
         actual='BASH=%s' % BASH)
+    # ENV-003：cmd.exe 的 `cd` 不换盘。这条不靠跑（本机 TEMP 与工作区同盘，跑不出差异），
+    # 靠断言「转换是否发生」——它守的是整条 GATE/SCA 链路能不能在 C:/D: 分盘的 runner 上跑通。
+    raw = 'cd "C:\\Users\\RUNNER~1\\Temp\\t1" && python -c "import os;print(os.getcwd())"'
+    fixed = _win_cd_fix(raw)
+    want = ('cd /d "C:\\Users\\RUNNER~1\\Temp\\t1" && python -c "import os;print(os.getcwd())"'
+            if os.name == 'nt' else raw)
+    untouched = _win_cd_fix('python -c "print(1)"')
+    rec('ENV-003', '环境', 'Windows 上 cd 前缀自动加 /d（cmd 不换盘，跨盘 cwd 会静默失效）',
+        fixed == want and untouched == 'python -c "print(1)"',
+        {'raw': raw, 'fixed': fixed},
+        expected='Windows: cd /d "…" && …；非 Windows: 原样',
+        actual=fixed)
 
 
 def test_tfb_collect():
@@ -3615,7 +3645,10 @@ def main():
     out.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({'out': str(out), 'passed': passed, 'total': total,
                       'critical_pass': critical_pass}, ensure_ascii=False))
-    return 0
+    # 红就是红：以前只要没崩就 return 0，于是 181/193 也能让 CI 的「全套回归」显绿，
+    # 真正的问题被下一道审计（AUD-7）抓到，读者却以为回归是好的（2026-12-25 windows-latest 实测）。
+    # 判据从「没崩」改成「有没有 FAIL」。
+    return 0 if passed == total else 1
 
 if __name__ == '__main__':
     raise SystemExit(main())
