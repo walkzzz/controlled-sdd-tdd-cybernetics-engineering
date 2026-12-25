@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -107,11 +108,32 @@ def decide(H: Optional[float], mode: str) -> Dict[str, Any]:
     return {"verdict": "pass", "reason": "H=%.4f ≥ %.2f" % (H, BAND_WATCH)}
 
 
+def _write_json_atomic(p: Path, obj: Any) -> None:
+    """原子写 + 留 `.bak`。
+
+    门禁自己也会写 `state.json`（`gate_hits` 回流）。这里的风险比指标更硬：写坏之后
+    `gate_mode` 读不出来，按 v1.29 的口径整条门禁判 `corrupt-state` 直接拦死——
+    **门禁把自己写坏，然后把自己锁死**。所以既要原子写，也要能从 `.bak` 恢复。
+    """
+    p.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(obj, ensure_ascii=False, indent=2) + "\n"
+    if p.exists():
+        try:
+            (p.parent / (p.name + ".bak")).write_bytes(p.read_bytes())
+        except OSError:
+            pass
+    tmp = p.parent / (p.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8", newline="\n")
+    os.replace(str(tmp), str(p))
+
+
 def record_hits(project: Path, verdict: str, mode: str, reason: str, refused: bool) -> None:
     p = project / ".csiv" / "state.json"
     st = _read_json(p)
     if not isinstance(st, dict):
-        st = {}
+        # 损坏时不覆盖：原件是唯一证据，覆盖掉就再也查不出档位原来是什么。
+        # 交给调用方先 `--repair-state`（从 .bak 恢复）或人工处理。
+        raise StateCorrupted("state.json 损坏，拒绝写回 gate_hits（否则档位证据丢失）")
     hits = st.get("gate_hits")
     if not isinstance(hits, dict):
         hits = {"blocked": 0, "alarmed": 0, "passed": 0, "refused_block": 0}
@@ -128,8 +150,34 @@ def record_hits(project: Path, verdict: str, mode: str, reason: str, refused: bo
     st["gate_hits"] = hits
     st["gate_mode"] = mode or st.get("gate_mode")
     st["last_gate"] = {"at": _now(), "verdict": verdict, "mode": mode, "reason": reason}
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    _write_json_atomic(p, st)
+
+
+def repair_state(project: Path) -> Dict[str, Any]:
+    """从 `.bak` 恢复 `state.json`；没有备份就拒绝编一份。
+
+    编一份等于用「默认 alarm」顶替「原来是 block」，把闸门悄悄调松——这正是 v1.29 修掉的
+    那个 bug 的另一种写法。所以优先级只有两条：能恢复就恢复，不能恢复就明确报「手工决定」。
+    """
+    p = project / ".csiv" / "state.json"
+    bak = project / ".csiv" / "state.json.bak"
+    broken = _json_state(p) == "corrupt"
+    if not broken:
+        return {"status": "nothing-to-repair", "state": str(p),
+                "note": "state.json 可解析，无需恢复"}
+    if _json_state(bak) != "ok":
+        return {"status": "no-backup", "state": str(p), "backup": str(bak),
+                "note": "没有可用的 .bak：请人工确认 gate_mode 原值后再写 state.json；"
+                        "脚本不替你猜档位（猜成 alarm 等于偷偷调松闸门）"}
+    data = json.loads(bak.read_text(encoding="utf-8"))
+    os.replace(str(bak), str(p))
+    return {"status": "repaired", "state": str(p), "restoredFrom": str(bak),
+            "gate_mode": (data or {}).get("gate_mode"),
+            "gate_hits": (data or {}).get("gate_hits")}
+
+
+class StateCorrupted(Exception):
+    """`state.json` 损坏：既不能当「未接线」放行，也不能被静默覆盖。"""
 
 
 def _now() -> str:
@@ -146,6 +194,8 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--strict-fit", action="store_true",
                     help="定律 4 硬校验：block 前必须 成熟度.gate_fit=有效，否则退出 4")
     ap.add_argument("--no-record", action="store_true", help="不写回 state.json（试算）")
+    ap.add_argument("--repair-state", action="store_true",
+                    help="state.json 损坏时从 .bak 恢复；没有 .bak 则拒绝（不替人猜档位）")
     args = ap.parse_args(argv)
 
     project = Path(args.project).resolve()
@@ -153,12 +203,21 @@ def main(argv: Optional[list] = None) -> int:
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
         return 2
 
+    if args.repair_state:
+        rep = repair_state(project)
+        print(json.dumps(rep, ensure_ascii=False))
+        # nothing-to-repair / repaired 算过；no-backup 是「需要人决定」，退 2 并给出理由。
+        return 2 if rep["status"] == "no-backup" else 0
+
     state_path = project / ".csiv" / "state.json"
     if args.mode == "auto" and _json_state(state_path) == "corrupt":
         # 损坏不许降档：block 态的项目如果 state.json 坏了，按 no-gate 放行等于把闸门拆了。
         print(json.dumps({"status": "corrupt-state", "verdict": "block", "mode": None,
                           "reason": "state.json 损坏（解析失败）：无法确认门禁档位，按 draft 处理，不放行",
-                          "hint": "修好或删掉 .csiv/state.json 再跑；删之前先确认 gate_mode 原值"},
+                          "recover": ("从备份恢复：python3 scripts/度量门.py <项目根> --repair-state"
+                                      if _json_state(state_path.parent / "state.json.bak") == "ok"
+                                      else "无 .bak：人工确认 gate_mode 原值后再写 state.json"),
+                          "hint": "修好再跑；别删了重建成 alarm——那等于把闸门调松"},
                          ensure_ascii=False))
         return 3
 
@@ -188,7 +247,10 @@ def main(argv: Optional[list] = None) -> int:
                    "nextStep": "先按告警态跑，命中率 ≥ 50%% 且误报 ≤ 20%% 再升阻断；缺口：%s"
                                % ("；".join(g["note"] for g in a["gaps"]) or "见 成熟度.py")}
             if not args.no_record:
-                record_hits(project, "refused", mode, str(out["reason"]), True)
+                try:
+                    record_hits(project, "refused", mode, str(out["reason"]), True)
+                except StateCorrupted as exc:
+                    out["recordFailed"] = str(exc)
             print(json.dumps(out, ensure_ascii=False))
             return 4
 
@@ -198,7 +260,13 @@ def main(argv: Optional[list] = None) -> int:
               "maturity": fit or None,
               "recorded": not args.no_record}
     if not args.no_record:
-        record_hits(project, d["verdict"], mode, d["reason"], False)
+        # 记账失败不改判决：判决是当场的结论，计数是回流统计。但必须报出来——
+        # 「静默没记上」会让命中率永远是 0，然后有人据此说「门禁没人被拦，说明没风险」。
+        try:
+            record_hits(project, d["verdict"], mode, d["reason"], False)
+        except StateCorrupted as exc:
+            result["recorded"] = False
+            result["recordFailed"] = str(exc)
     print(json.dumps(result, ensure_ascii=False))
     if d["verdict"] == "block":
         return 3

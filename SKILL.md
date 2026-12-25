@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.30.0
+  version: 1.31.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.30.0
+version: 1.31.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -271,6 +271,12 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 3. **口径漂移**：用当前 `SCALE` 重新归一化 `evidence.values` 与记录值比（`caliberDrift`）；用当前 `W` 归一化后与记录权重比（`weightDrift`）。这两项是**变更提示，不是错误**：旧条目按记录权重仍能复算通过，只是跨条目比较要打标——否则「权重换了导致 H 整体抬升」会被误读成系统变好。
 
 `巡检.py` 已接入：`mismatch` 出「历史 H 与证据不符」、`partial` 出「历史不可复算」、`weightDrift` 出「权重表变更（趋势断代）」，三条都进周报「已识别的偏差」。
+
+**门禁状态自愈（`度量门.py --repair-state`）**：门禁每次判决都会把 `gate_hits` 写回 `.csiv/state.json`，所以**门禁自己也是被治理对象**（定律 7 自指）。这里踩过一次自己挖的坑：v1.29 把「`state.json` 损坏」判成 `corrupt-state` 并退 3（方向对，闸门不许凭空消失），但当时的提示只有「修好或删掉」——而删掉重建成 `alarm` 等于偷偷把闸门调松。现在三条收尾：
+
+1. **原子写 + `.bak`**：`state.json` 走 `state.json.tmp` + `os.replace`，改之前把旧版复制成 `state.json.bak`；写一半崩了要么旧版完整、要么新版完整。
+2. **损坏时拒绝覆盖**：`record_hits` 拿到解析不了的 `state.json` 抛 `StateCorrupted`，**不写回**——原件是唯一能证明「原来是 block」的证据。判决照常输出（记账失败不改判决），但结果带 `recorded=false` / `recordFailed`，否则命中率永远是 0，还会被读成「没人被拦说明没风险」。
+3. **能恢复就恢复，不能恢复就明说**：`--repair-state` 从 `.bak` 恢复（`status=repaired` 并回报原 `gate_mode`）；没有 `.bak` 时 `status=no-backup`、退 2，**脚本不替你猜档位**。`corrupt-state` 输出也带 `recover` 字段，直接给出该跑的命令。
 
 **变更覆盖率 cΔ 的采集口径**：`cΔ` 只认「覆盖的变更语句 ÷ 变更语句」。先出覆盖率报告（Python：`coverage json -o .csiv/coverage.json`；MoonBit：`moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml`；Java/JS 的 cobertura 报告直接可用），再 `python3 scripts/度量.py <项目根> --input 观测.json --derive-c`：脚本自己跑 `git diff -U0`（或用 `--diff` 指定 diff、`--diff-base main..HEAD` 指定区间），只取新增行 ∩ 报告里的语句行。报告里没有的变更文件计入 `unmeasuredLines`，**不当未覆盖**；变更行全是注释时空行/注释不进语句集，分母为 0 就报「无可判定变更语句」，**不许算成 1.0**。Windows 上报告写反斜杠、git 写斜杠，脚本会归一路径（不归一就会出现「一条都对不上」的假阴性）。
 

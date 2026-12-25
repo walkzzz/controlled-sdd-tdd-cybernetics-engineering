@@ -1965,6 +1965,82 @@ def test_metrics_gate():
         actual=f"{strict['exit_code']}/{good['exit_code']}/{loose['exit_code']}")
 
 
+def test_gate_state():
+    """STA-001..004：门禁自己写 `state.json` 时的原子性、损坏拒绝覆盖与自愈路径。
+
+    v1.29 把「state.json 损坏」判成 `corrupt-state` 并退 3，方向是对的（闸门不许凭空消失），
+    但它留下一个自己挖的坑：`record_hits` 每次判决都改写 `state.json`，一旦写到一半崩，
+    门禁就把自己锁死，而当时的提示只有「修好或删掉」——删掉重建成 alarm 等于偷偷调松。
+    这四条钉住正确的收尾：原子写 + `.bak`、损坏时**拒绝覆盖原件**、能从 `.bak` 恢复、
+    没有 `.bak` 时明确说「需要人决定档位」而不是替你猜。
+    """
+    gt = SKILL / 'scripts' / '度量门.py'
+    obs_h = {"schema": 1, "history": [{"at": "2026-12-01T00:00:00Z", "H": 0.31,
+                                      "band": "healthy"}]}
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'metrics.json', obs_h)
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "alarm"})
+        r1 = run(f'{PY} {q(gt)} {q(p)}')
+        st1 = json.loads((p / '.csiv' / 'state.json').read_text(encoding='utf-8'))
+        bak = p / '.csiv' / 'state.json.bak'
+        bak_ok = bak.exists() and json.loads(bak.read_text(encoding='utf-8')).get('gate_mode') == 'alarm'
+        rec('STA-001', '门禁状态', '判决回流原子写并留 .bak，无 .tmp 残留',
+            r1['exit_code'] == 0 and bak_ok
+            and st1.get('gate_hits', {}).get('passed') == 1
+            and not (p / '.csiv' / 'state.json.tmp').exists(),
+            {'exit': r1['exit_code'], 'bak': bak_ok,
+             'hits': st1.get('gate_hits'),
+             'tmpLeft': (p / '.csiv' / 'state.json.tmp').exists()},
+            expected='exit 0 / .bak=alarm / passed=1 / 无 .tmp',
+            actual=str(st1.get('gate_hits')))
+
+        # STA-002：损坏 + 有 .bak → 提示里给可执行恢复命令；repair 后门禁恢复正常
+        (p / '.csiv' / 'state.json').write_text('{"gate_mode": "alarm"', encoding='utf-8')
+        r2 = run(f'{PY} {q(gt)} {q(p)}')
+        r2b = run(f'{PY} {q(gt)} {q(p)} --repair-state')
+        r2c = run(f'{PY} {q(gt)} {q(p)}')
+        o2 = json.loads(r2['stdout']) if r2['stdout'].strip().startswith('{') else {}
+        o2b = json.loads(r2b['stdout']) if r2b['stdout'].strip().startswith('{') else {}
+        rec('STA-002', '门禁状态', '损坏时给 --repair-state 恢复路径，恢复后门禁照常判定',
+            r2['exit_code'] == 3 and '--repair-state' in str(o2.get('recover'))
+            and o2b.get('status') == 'repaired' and o2b.get('gate_mode') == 'alarm'
+            and r2c['exit_code'] == 0,
+            {'corrupt_exit': r2['exit_code'], 'recover': o2.get('recover'),
+             'repair': o2b.get('status'), 'after_exit': r2c['exit_code']},
+            expected='退 3 + recover 指向 repair + repaired + 恢复后 exit 0',
+            actual='%s/%s/%s' % (r2['exit_code'], o2b.get('status'), r2c['exit_code']))
+
+        # STA-003：损坏 + 无 .bak → 拒绝编一份（不替人猜档位），且不许创建 state.json
+        (p / '.csiv' / 'state.json.bak').unlink()
+        (p / '.csiv' / 'state.json').write_text('{"gate_mode": "alarm"', encoding='utf-8')
+        before = (p / '.csiv' / 'state.json').read_bytes()
+        r3 = run(f'{PY} {q(gt)} {q(p)} --repair-state')
+        o3 = json.loads(r3['stdout']) if r3['stdout'].strip().startswith('{') else {}
+        rec('STA-003', '门禁状态', '无 .bak 时拒绝猜档位：no-backup 退 2、原件字节不变',
+            r3['exit_code'] == 2 and o3.get('status') == 'no-backup'
+            and (p / '.csiv' / 'state.json').read_bytes() == before,
+            {'exit': r3['exit_code'], 'status': o3.get('status'),
+             'unchanged': (p / '.csiv' / 'state.json').read_bytes() == before},
+            expected='no-backup / 退 2 / 不写文件',
+            actual='%s/%s' % (r3['exit_code'], o3.get('status')))
+
+        # STA-004：损坏时 record 必须拒绝覆盖原件（否则档位证据丢了就再也查不出）
+        me = _load_script('度量门.py')
+        before4 = (p / '.csiv' / 'state.json').read_bytes()
+        raised = False
+        try:
+            me.record_hits(p, 'pass', 'alarm', 'test', False)
+        except Exception as exc:
+            raised = 'StateCorrupted' in type(exc).__name__ or '损坏' in str(exc)
+        rec('STA-004', '门禁状态', 'state.json 损坏时 record_hits 拒绝写回（不覆盖唯一证据）',
+            raised and (p / '.csiv' / 'state.json').read_bytes() == before4,
+            {'raised': raised,
+             'unchanged': (p / '.csiv' / 'state.json').read_bytes() == before4},
+            expected='抛 StateCorrupted 且原件字节不变',
+            actual=str(raised))
+
+
 def test_structure_and_wiring():
     """STR-001..003 + WIR-001..003：§8 的失效模式与 L1/L3 接线都必须可算、可拒。
 
@@ -3530,9 +3606,11 @@ def test_chaos():
            'CHA-003': 'state.json 损坏 → 退出 3 + corrupt-state + block',
            'CHA-004': 'metrics 损坏 → metricsCorrupted=true 且说明写「损坏」',
            'CHA-005': '基线翻转一位 → heal verify 非零并点名该文件',
-           'CHA-006': '损坏时 --report 退 2，不拿空历史编周报'}
+           'CHA-006': '损坏时 --report 退 2，不拿空历史编周报',
+           'CHA-007': '门禁写坏自己后可 --repair-state 从 .bak 自愈，不靠猜档位'}
     grp = {'CHA-001': '混沌', 'CHA-002': '混沌', 'CHA-003': '混沌',
-           'CHA-004': '混沌', 'CHA-005': '混沌', 'CHA-006': '混沌'}
+           'CHA-004': '混沌', 'CHA-005': '混沌', 'CHA-006': '混沌',
+           'CHA-007': '混沌'}
     for cid, want in exp.items():
         s = scen.get(cid)
         if s is None:
@@ -3749,6 +3827,7 @@ def main():
     test_history_verify()
     test_maturity_gate_fit()
     test_metrics_gate()
+    test_gate_state()
     test_structure_and_wiring()
     test_patrol()
     test_loop_dynamics()

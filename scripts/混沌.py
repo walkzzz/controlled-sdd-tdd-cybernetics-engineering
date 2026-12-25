@@ -238,7 +238,41 @@ def cha_006(tmp: Path) -> Dict[str, Any]:
             "passed": passed, "basis": "定律 3 反馈必须真（假绿比没数据更贵）"}
 
 
-SCENARIOS = [cha_001, cha_002, cha_003, cha_004, cha_005, cha_006]
+def cha_007(tmp: Path) -> Dict[str, Any]:
+    """门禁把自己写坏之后必须能自愈：`.bak` 存在 → 恢复原档位，而不是让人删了重建成 alarm。"""
+    root = _proj(tmp, metrics=json.dumps({"schema": 1, "history": [_ok_entry()]}),
+                 state=json.dumps({"gate_mode": "alarm"}))
+    csiv = root / ".csiv"
+    code1, _ = _run("度量门.py", [str(root)])          # 正常判一次，产生 .bak
+    bak = csiv / "state.json.bak"
+    (csiv / "state.json").write_text(HALF, encoding="utf-8")   # 模拟写盘崩溃
+    code2, out2 = _run("度量门.py", [str(root)])
+    payload2: Dict[str, Any] = {}
+    try:
+        payload2 = json.loads([ln for ln in out2.splitlines() if ln.startswith("{")][-1])
+    except Exception:
+        pass
+    code3, out3 = _run("度量门.py", [str(root), "--repair-state"])
+    payload3: Dict[str, Any] = {}
+    try:
+        payload3 = json.loads([ln for ln in out3.splitlines() if ln.startswith("{")][-1])
+    except Exception:
+        pass
+    code4, _ = _run("度量门.py", [str(root)])          # 恢复后应回到正常判定
+    passed = (code1 == 0 and bak.exists() and code2 == 3
+              and payload2.get("status") == "corrupt-state"
+              and "--repair-state" in str(payload2.get("recover"))
+              and code3 == 0 and payload3.get("status") == "repaired"
+              and payload3.get("gate_mode") == "alarm" and code4 == 0)
+    return {"id": "CHA-007", "title": "门禁写坏自己后可从 .bak 自愈，不靠猜档位",
+            "expect": "corrupt-state(退3) → recover 指向 --repair-state → repaired → 判定恢复",
+            "actual": {"first": code1, "corrupt": code2,
+                       "recover": payload2.get("recover"),
+                       "repair": payload3.get("status"), "after": code4},
+            "passed": passed, "basis": "定律 4 门禁适配 / 定律 7 自指（门禁也是被治理对象）"}
+
+
+SCENARIOS = [cha_001, cha_002, cha_003, cha_004, cha_005, cha_006, cha_007]
 
 
 def main(argv: Optional[List[str]] = None) -> int:
