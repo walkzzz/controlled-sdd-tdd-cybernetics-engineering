@@ -5,7 +5,7 @@
 仅依赖标准库（yaml 可选）。SKILL 路径由环境变量 CSIV_SKILL 指定。
 """
 from __future__ import annotations
-import json, os, shlex, shutil, subprocess, tempfile, time, sys, hashlib, importlib.util, zipfile
+import json, os, re, shlex, shutil, subprocess, tempfile, time, sys, hashlib, importlib.util, zipfile
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -624,11 +624,16 @@ def _meta_version():
         return 'unknown'
 
 
-def _tree_hashes():
-    """技能本体的 {路径: sha256}，口径与 自愈.py 的 tracked_files() 同源。
+def _tree_bytes():
+    """技能本体的 {路径: 原始字节}，口径与 自愈.py 的 tracked_files() 同源。
 
     刻意复用自愈的单一定义而不是在这里重写一遍：两套清单一旦分叉，
     「本体没被改」和「基线认为本体没被改」就成了两个不同的命题。
+
+    2026-12-25（S107）由「只存 sha256」改成「存字节」：留哈希只能判出「变了」，
+    判不出「变在哪」，于是一律整体判红。而本目录被多个会话共用，版本号递增
+    （SKILL.md 的 version 行 + 变更记录.md 追加）是发布纪律的正常动作，不是
+    用例污染本体——整体判红把这两件事混成一件，复盘门因此连红两轮。
     """
     spec = importlib.util.spec_from_file_location("csiv_heal_for_iso", SKILL / "scripts" / "自愈.py")
     m = importlib.util.module_from_spec(spec)
@@ -639,12 +644,49 @@ def _tree_hashes():
         # 它不属于「用例污染本体」的范畴，纳入比对只会制造假红。
         if rel == "references/经验库.md":
             continue
-        out[rel] = hashlib.sha256((SKILL / rel).read_bytes()).hexdigest()
+        out[rel] = (SKILL / rel).read_bytes()
     return out
 
 
-def _hash_diff(a: dict, b: dict) -> list[str]:
-    return sorted(set(a) ^ set(b)) + sorted(k for k in a if k in b and a[k] != b[k])
+_VER_LINE = re.compile(rb"(?m)^version:[^\n]*$")
+
+
+def _iso_diff(before: dict, after: dict):
+    """返回 (真污染, 豁免项)。豁免只认两种「发布纪律允许的」变化，且必须是**最小形态**：
+
+    - SKILL.md：抹掉 `version:` 行后必须逐字节相同（正文被动照样算污染）
+    - 变更记录.md：必须是纯追加（历史行被改被删照样算污染）
+    其余文件逐字节相同，无豁免。
+
+    这条用例原先只比哈希，把「版本 +1」和「正文被乱写」判成同一件事。豁免必须是
+    可打印的形态（`变更记录.md(追加 812B)`），不能只写「已豁免」——审计的人要能一眼
+    看出放行的是哪几个字节，否则豁免本身就是新的黑箱。
+    """
+    dirty, exempt = [], []
+    for rel in sorted(set(before) | set(after)):
+        if rel not in before:
+            dirty.append(f"{rel}(新增)")
+            continue
+        if rel not in after:
+            dirty.append(f"{rel}(消失)")
+            continue
+        a, b = before[rel], after[rel]
+        if a == b:
+            continue
+        if rel == "SKILL.md":
+            if _VER_LINE.sub(b"version: <V>", a) == _VER_LINE.sub(b"version: <V>", b):
+                exempt.append("SKILL.md(version 行)")
+            else:
+                dirty.append("SKILL.md(正文)")
+            continue
+        if rel == "变更记录.md":
+            if b.startswith(a):
+                exempt.append(f"变更记录.md(追加 {len(b) - len(a)}B)")
+            else:
+                dirty.append("变更记录.md(非纯追加)")
+            continue
+        dirty.append(rel)
+    return dirty, exempt
 
 
 def test_release_provenance():
@@ -1197,7 +1239,7 @@ def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
     out.parent.mkdir(parents=True, exist_ok=True)
-    before = _tree_hashes()
+    before = _tree_bytes()
     test_format(); test_trigger(); test_scripts(); test_doctor(); test_heal(); test_gate_isolated(); test_safety()
     test_release_discipline()
     test_release_provenance()
@@ -1210,19 +1252,19 @@ def main():
     test_retro_close()
     test_exit_contract()
     bases = test_scale(); test_state_machine(); test_concurrency(bases); test_compat_ci()
-    after = _tree_hashes()
-    changed = _hash_diff(before, after)
-    if changed:
+    after = _tree_bytes()
+    dirty, exempt = _iso_diff(before, after)
+    if dirty:
         # 本机实测：多个项目会话共用同一 Skill 目录（t-gis / torch.mbt / cann.mbt 同时在线），
         # 别的会话的 doctor --heal 会从它自己的基线把文件恢复回去。这类外部改写会在数秒内被
         # 复原或再次改写，而本套件自己留下的污染（例如写坏的 state.json）会一直坏下去——
         # 所以差异出现时等 1.5 s 复检一次，仍不同才判红。
         time.sleep(1.5)
-        changed = _hash_diff(before, _tree_hashes())
-    rec('ISO-001', '隔离', '全套用例跑完技能本体零改动', not changed,
-        {'tracked': len(before), 'changed': changed[:8]},
-        expected='本体哈希不变',
-        actual='零改动' if not changed else '被改: ' + ', '.join(changed[:8]))
+        dirty, exempt = _iso_diff(before, _tree_bytes())
+    rec('ISO-001', '隔离', '全套用例跑完技能本体零改动', not dirty,
+        {'tracked': len(before), 'dirty': dirty[:8], 'exempt': exempt[:8]},
+        expected='本体不变（仅放行 version 行与变更记录纯追加）',
+        actual='零改动' if not dirty else '被改: ' + ', '.join(dirty[:8]))
     passed = sum(x['status'] == 'PASS' for x in RESULTS)
     total = sum(x['status'] in ('PASS', 'FAIL') for x in RESULTS)
     crit_ids = ('GATE', 'SCA-C', 'SEC', 'FMT', 'PRE', 'SCR', 'DOC', 'HEAL')
