@@ -1479,6 +1479,57 @@ def test_failure_evidence():
         actual=f"same_sig={sig_a == sig_b} seen={r1.get('failure_seen')}/{r2.get('failure_seen')} lines={lines}")
 
 
+def test_version_claim():
+    """CLAIM-001：版本号要在动手前申报，死掉的申报按心跳过期自动失效。
+
+    本机多个会话共用同一技能目录，已真实发生三次抢号：两条线同时升到同号，后发的 409，
+    或半成品先占住号。撞车后才让号，代价是空号与不可信回执 —— 所以要在发布前就可见。
+    这里用临时申报文件验证四件事：首次申报成功、同 pid 同号可重入、别的活线占着报 held、
+    心跳过期可接管且带 previous 留痕。
+    """
+    spec = importlib.util.spec_from_file_location("csiv_sp_claim", SKILL / 'scripts/sync_publish.py')
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+    tmpdir = Path(tempfile.mkdtemp(prefix='csiv_claim_'))
+    real_file, real_now = sp.CLAIM_FILE, sp._now
+    clock = [1_000_000.0]
+    try:
+        sp.CLAIM_FILE = tmpdir / 'claims.json'
+        sp._now = lambda: clock[0]
+        first = sp.claim_version(SKILL, '1.5.0')
+        again = sp.claim_version(SKILL, '1.5.0')          # 同进程同号：可重入
+        sp.record = None
+        # 伪造另一条活线（不同 pid）占 1.5.1
+        data = sp._load_claims()
+        data[sp._claim_key()] = {'version': '1.5.1', 'pid': os.getpid() + 999, 'host': 'other',
+                                 'dir': 'D:\\forMoonve\\x', 'at': clock[0], 'heartbeat': clock[0]}
+        sp._save_claims(data)
+        held = sp.claim_version(SKILL, '1.5.1')
+        held_other = sp.claim_version(SKILL, '1.5.2')   # 异号也不行：同一时刻只允许一条线发布
+        clock[0] += sp.CLAIM_TTL + 1                       # 让对方心跳过期
+        data[sp._claim_key()] = {'version': '1.5.1', 'pid': os.getpid() + 999, 'host': 'other',
+                                 'dir': 'D:\\forMoonve\\x', 'at': clock[0] - 10_000,
+                                 'heartbeat': clock[0] - 10_000}
+        sp._save_claims(data)
+        takeover = sp.claim_version(SKILL, '1.5.3')
+        rele = sp.release_version('1.5.3')
+        after = sp._load_claims()
+    finally:
+        sp.CLAIM_FILE, sp._now = real_file, real_now
+    rec('CLAIM-001', '发布', '版本号发布前申报：活线占号即拒发（含异号），心跳过期自动接管',
+        first['status'] == 'claimed' and again['status'] == 'claimed'
+        and held['status'] == 'held' and '同一个号' in held.get('hint', '')
+        and held_other['status'] == 'held' and '换号段也不能绕' in held_other.get('hint', '')
+        and takeover['status'] == 'claimed' and takeover.get('took_over_stale') is True
+        and (takeover.get('previous') or {}).get('pid') == os.getpid() + 999
+        and rele['status'] == 'released' and sp._claim_key() not in after,
+        {'first': first['status'], 'again': again['status'], 'held_same': held['status'],
+         'held_other_version': held_other['status'], 'takeover': takeover.get('status'),
+         'took_over_stale': takeover.get('took_over_stale'), 'released': rele['status']},
+        expected='claimed/claimed/held(同号)/held(异号)/claimed(接管过期)/released',
+        actual=f"{first['status']}/{held['status']}/{held_other['status']}/{takeover['status']}/{rele['status']}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1496,6 +1547,7 @@ def main():
     test_version_exists_triage()
     test_doc_numbering()
     test_failure_evidence()
+    test_version_claim()
     test_license_terms()
     test_line_endings()
     test_retro_close()

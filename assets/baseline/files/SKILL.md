@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.36
+  version: 1.4.37
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.36
+version: 1.4.37
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -39,7 +39,8 @@ version: 1.4.36
 6. 发布门禁链：doctor → 技能全套回归 → `heal.sh verify/snapshot/integrity` → `skillhub publish --dry-run` → 发布 → 远端版本复核；任一失败即停，绝不发布未过门禁的包。
 7. **发布归属**：回执 `~/.skillhub/csiv_publish_receipts.json` 除版本与 `versionId` 外，还记 `contentFingerprint`（打包内容指纹）、`fileCount`、`zipBytes`、`uploadedAt`、`uploadedFrom`（哪个目录发的）与最近 10 条 `history`。判断「远端那个版本号上是不是我这份内容」只认指纹，不认版本号，也不认回执文件时间戳。
 8. 自动安装链：`skillhub search` 查远端版本 → `skillhub install --force` → 复核 `_meta.json` 版本 → `heal.sh verify` + `doctor.sh`；失败则 `--heal` 后复验并如实报告。
-9. **发布失败先分类，再决定要不要重试**：`do_publish` / `do_upgrade` 的失败结果除 `detail` 外必带 `failure_kind`（`deterministic|retryable|unknown`）、`failure_code`、`retryable`、`hint`、`attempts`（每次尝试的 rc 与归类）。
+9. **版本号先申报再动手**：`do_publish` 在跑门禁链**之前**把「我要发 x.y.z」写进 `~/.skillhub/csiv_version_claims.json`（`CSIV_CLAIM_FILE` 可覆盖），带 `pid/host/dir/heartbeat`，TTL 900 s。别的活着的执行线占着该技能（同号或异号都一样）→ `status=blocked-version-claimed` 退出 1，一个门禁都不跑；心跳过期视为对方已死，可接管并在结果里带 `previous` 留痕。发布结束（无论成败）在 `finally` 里释放，只释放自己的。抢号事故都发生在「两条线各自跑完几分钟门禁、然后在同一刻上传」，只在上传那一秒占号等于没占 —— 所以申报必须在门禁之前。
+10. **发布失败先分类，再决定要不要重试**：`do_publish` / `do_upgrade` 的失败结果除 `detail` 外必带 `failure_kind`（`deterministic|retryable|unknown`）、`failure_code`、`retryable`、`hint`、`attempts`（每次尝试的 rc 与归类）。
    - `deterministic`：对包/版本/凭据的确定性拒绝 —— `400 不允许的文件类型`、`409 VERSION_EXISTS`、`未登录`、无权限。**禁止重试**，重试一百次还是同一个拒绝，只按 `hint` 改包、改版本号或重新登录。
    - `retryable`：网络类与 5xx（`WinError 10060`、超时、`502`）。退避 `5s / 15s / 30s`，最多 3 次，任一次成功即止。
    - `unknown`：**不重试**。不认识就不拿平台限流去赌，只报 `detail` 交人判断。

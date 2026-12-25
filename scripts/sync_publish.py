@@ -388,6 +388,103 @@ def _namespace() -> str:
     return SLUG.split("/", 1)[0].lstrip("@")
 
 
+# ---------- 版本号占用申报（跨会话，防同号互踩） ----------
+# 本机多个项目会话共用同一个技能目录，已经真实发生过三次抢号：两条线同时升到同一版本号，
+# 后发的那条 409 VERSION_EXISTS，或把半成品先占住号。撞车后只能在发布时被动让号，
+# 代价是空号与不可信回执。这里让「我要用这个号」在动手前就可见：申报文件放 ~/.skillhub
+# （跨技能目录共享），带心跳与 TTL，进程崩掉超时即失效，不需要人工清理。
+CLAIM_FILE = Path(os.environ.get("CSIV_CLAIM_FILE")
+                  or (Path.home() / ".skillhub" / "csiv_version_claims.json"))
+CLAIM_TTL = 900
+_now = time.time
+
+
+def _claim_key() -> str:
+    return "%s/%s" % (_namespace(), SLUG.lstrip("@").split("/", 1)[-1])
+
+
+def _host() -> str:
+    return os.environ.get("COMPUTERNAME") or os.environ.get("HOSTNAME") or "unknown"
+
+
+def _load_claims() -> Dict[str, Any]:
+    try:
+        if CLAIM_FILE.exists():
+            data = json.loads(CLAIM_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _save_claims(data: Dict[str, Any]) -> None:
+    try:
+        CLAIM_FILE.parent.mkdir(parents=True, exist_ok=True)
+        CLAIM_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                              encoding="utf-8", newline="\n")
+    except OSError:
+        pass  # 申报是协作优化，写不下去不能阻断发布本身
+
+
+def claim_version(skill_root: Path, v_s: str, ttl: int = CLAIM_TTL,
+                  force: bool = False) -> Dict[str, Any]:
+    """【中】申报版本号；被别的活着的执行线占着就报 held，别发同号。
+
+    判活只认心跳时间：同 pid 同号视为自己（可重入刷新），心跳过期即视为对方已死、可接管。
+    """
+    claims = _load_claims()
+    key = _claim_key()
+    cur = claims.get(key) if isinstance(claims.get(key), dict) else None
+    now = _now()
+    mine = bool(cur) and cur.get("pid") == os.getpid() and cur.get("version") == v_s
+    stale = True
+    age = None
+    if cur and not mine:
+        age = now - float(cur.get("heartbeat") or 0)
+        stale = age >= ttl
+        if not stale and not force:
+            # 不变式是「同一时刻只有一条线在发布该技能」：换号段也不行，两个包同时上传
+            # 会让回执与索引互相覆盖。同号与异号给不同说法，别让人误以为「跳号就能绕」。
+            if cur.get("version") == v_s:
+                hint = ("另一条执行线 %ds 前申报了同一个号 %s（pid=%s，目录 %s）：不要发同号，"
+                        "等它结束或改号后再发" % (int(age), v_s, cur.get("pid"), cur.get("dir")))
+            else:
+                hint = ("另一条执行线 %ds 前申报了 %s（pid=%s，目录 %s），正在发布该技能："
+                        "等它结束再发，换号段也不能绕（两个包同时上传会互相覆盖回执与索引）"
+                        % (int(age), cur.get("version"), cur.get("pid"), cur.get("dir")))
+            return {"status": "held", "version": cur.get("version"), "pid": cur.get("pid"),
+                    "host": cur.get("host"), "dir": cur.get("dir"),
+                    "age_seconds": int(age), "ttl": ttl, "hint": hint}
+    claims[key] = {"version": v_s, "pid": os.getpid(), "host": _host(),
+                   "dir": str(skill_root), "at": (cur or {}).get("at", now) if mine else now,
+                   "heartbeat": now}
+    _save_claims(claims)
+    return {"status": "claimed", "version": v_s, "took_over_stale": bool(cur and not mine and stale),
+            "previous": cur if cur and not mine else None}
+
+
+def heartbeat_claim(v_s: str) -> None:
+    """【中】长门禁期间刷新心跳，避免自己申报的号被别的会话判死接管。"""
+    claims = _load_claims()
+    cur = claims.get(_claim_key())
+    if isinstance(cur, dict) and cur.get("pid") == os.getpid() and cur.get("version") == v_s:
+        cur["heartbeat"] = _now()
+        _save_claims(claims)
+
+
+def release_version(v_s: str) -> Dict[str, Any]:
+    """【中】发布结束（成功或失败）后释放申报；只释放自己的，不误删别人的。"""
+    claims = _load_claims()
+    key = _claim_key()
+    cur = claims.get(key)
+    if isinstance(cur, dict) and cur.get("version") == v_s and cur.get("pid") == os.getpid():
+        del claims[key]
+        _save_claims(claims)
+        return {"status": "released", "version": v_s}
+    return {"status": "not-mine", "version": v_s}
+
+
+
 def parse_detail_payload(text: str) -> Tuple[Optional[Tuple[int, int, int]], str]:
     """【中】解析技能详情接口返回体，取 latestVersion.version。
 
@@ -722,6 +819,31 @@ def reconcile_retry_collision(res: Dict[str, Any], v_s: str, version: Tuple[int,
 
 def do_publish(skill_root: Path, project_root: Path, version: Tuple[int, int, int],
                dry_run: bool, skip_suite: bool) -> Dict[str, Any]:
+    """【中】发布入口：先申报版本号，再跑门禁链，结束（无论成败）释放申报。
+
+    申报放在门禁链**之前**：抢号事故都发生在「两条线各自跑完几分钟门禁、然后在同一刻上传」，
+    只在真正上传那一秒占号等于没占。门禁期间靠 TTL(900s) 保活，进程崩掉也不会留下死锁。
+    """
+    v_s = ver_str(version)
+    if dry_run:
+        return dict(_publish_body(skill_root, project_root, version, dry_run, skip_suite),
+                    claim={"status": "skipped-dry-run"})
+    claim = claim_version(skill_root, v_s)
+    if claim.get("status") == "held":
+        return {"action": "publish", "status": "blocked-version-claimed", "version": v_s,
+                "claim": claim, "hint": claim.get("hint"),
+                "reason": "版本号被另一条执行线占着，未开始跑门禁"}
+    heartbeat_claim(v_s)
+    try:
+        res = _publish_body(skill_root, project_root, version, dry_run, skip_suite)
+    finally:
+        release_version(v_s)
+    res["claim"] = claim
+    return res
+
+
+def _publish_body(skill_root: Path, project_root: Path, version: Tuple[int, int, int],
+                  dry_run: bool, skip_suite: bool) -> Dict[str, Any]:
     """【中】发布门禁链：doctor → 基线重建 → verify/integrity → 回归 → dry-run → 发布 → 远端复核。
 
     基线重建必须先于回归：本地更新（含本脚本自身）会改变 SKILL.md/脚本哈希，
@@ -1069,7 +1191,8 @@ def main() -> int:
     print(json.dumps(res, ensure_ascii=False))
     if res.get("status") in ("error", "failed", "blocked", "verify-failed",
                              "same-version-different-content",
-                             "blocked-audit-fail", "published-audit-fail"):
+                             "blocked-audit-fail", "published-audit-fail",
+                             "blocked-version-claimed"):
         return 1
     if res.get("status") == "audit-fail":
         return 1
