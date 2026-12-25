@@ -152,25 +152,36 @@ def main():
             lines += [f"#### {it['id']} [{it['severity']}] {it['stage']}（closed）", "",
                       it["summary"], "",
                       f"- 处置: {it.get('resolution') or '（未写处置）'}", ""]
-    # 覆盖前先归档旧报告：复盘报告.md 是单一文件名，但每个任务都往里写，
-    # 直接 write_text 会把上一个任务的复盘（含人工追加的处置结论）静默抹掉——
-    # 审计价值最高的东西恰好最先消失。旧报告改为按任务号另存。
+    # 存档用**内容指纹**定名，而不是「任务号 + 报错」。
+    # 上一版按任务号写、内容不同就退 2，想拦的是「残本」，代价却是正常工作流被拦死：
+    # task_id 缺省取项目名，同一项目第二次复盘（新问题进来、旧问题关闭）必然内容不同，
+    # 于是「复盘-有阻塞」这条最基本的流程直接退 2（EXIT-001 / CLS-001 抓到的就是它）。
+    # 内容指纹同时满足两个要求：同一次复盘重复跑不落第二份（同名同内容），
+    # 不同内容必落新文件且永不覆盖，也不必猜 -1/-2 序号。
+    body = "\n".join(lines)
+    safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in rep["task_id"])
+    sig = hashlib.sha1(body.encode("utf-8")).hexdigest()[:8]
+    arch = csiv / f"复盘报告-{safe}-{sig}.md"
+    if not arch.exists():
+        arch.write_text(body, encoding="utf-8", newline="\n")
+
     rp = csiv / "复盘报告.md"
+    # 滚动里的旧内容（同一项目的上一轮，或别的任务）先按它自己的指纹补存一份，
+    # 再覆盖滚动报告——覆盖不是删除，旧内容永远有一份按指纹命名的原文。
     if rp.exists() and rp.read_text(encoding="utf-8").strip():
         old = rp.read_text(encoding="utf-8")
-        old_tid = ""
-        for ln in old.splitlines()[:1]:
-            if ln.startswith("# 事后复盘报告 · "):
-                old_tid = ln.split("· ", 1)[1].strip()
-        safe = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in (old_tid or "prev"))
-        arch = csiv / f"复盘报告-{safe}.md"
-        n = 1
-        while arch.exists() and arch.read_text(encoding="utf-8") != old:
-            arch = csiv / f"复盘报告-{safe}-{n}.md"
-            n += 1
-        if not arch.exists():
-            arch.write_text(old, encoding="utf-8", newline="\n")
-    (csiv / "复盘报告.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+        if old.rstrip() != body.rstrip():
+            old_tid = ""
+            for ln in old.splitlines()[:1]:
+                if ln.startswith("# 事后复盘报告 · "):
+                    old_tid = ln.split("· ", 1)[1].strip()
+            safe_old = "".join(ch if (ch.isalnum() or ch in "-_") else "_"
+                               for ch in (old_tid or rep["task_id"]))
+            osig = hashlib.sha1(old.encode("utf-8")).hexdigest()[:8]
+            old_arch = csiv / f"复盘报告-{safe_old}-{osig}.md"
+            if not old_arch.exists():
+                old_arch.write_text(old, encoding="utf-8", newline="\n")
+    rp.write_text(body, encoding="utf-8", newline="\n")
 
     # 更新状态文件
     st = csiv / "state.json"

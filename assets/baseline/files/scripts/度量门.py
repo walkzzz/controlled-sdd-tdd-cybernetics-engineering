@@ -136,8 +136,8 @@ def record_hits(project: Path, verdict: str, mode: str, reason: str, refused: bo
         raise StateCorrupted("state.json 损坏，拒绝写回 gate_hits（否则档位证据丢失）")
     hits = st.get("gate_hits")
     if not isinstance(hits, dict):
-        hits = {"blocked": 0, "alarmed": 0, "passed": 0, "refused_block": 0}
-    for k in ("blocked", "alarmed", "passed", "refused_block"):
+        hits = {}
+    for k in ("blocked", "alarmed", "passed", "refused_block", "truePositive", "falsePositive"):
         hits.setdefault(k, 0)
     if refused:
         hits["refused_block"] += 1
@@ -180,6 +180,105 @@ class StateCorrupted(Exception):
     """`state.json` 损坏：既不能当「未接线」放行，也不能被静默覆盖。"""
 
 
+# 定律 4 的升档判据（理论 §7.2）：block 要站得住，得有人工复核过的命中率与误报率。
+MIN_REVIEW_SAMPLES = 5
+MIN_PRECISION = 0.5      # 拦截里至少一半是真问题
+MAX_FALSE_POSITIVE = 0.2  # 误报不超过 20%
+
+
+def gate_effect(project: Path) -> Dict[str, Any]:
+    """门禁有效性：用「拦截 + 人工复核」算命中率/误报率，而不是只看拦了几次。
+
+    坑在哪：`gate_hits.blocked` 只说明拦过，不说明拦对。一个 100% 误报的门禁
+    拦得越多越糟——两个星期后所有人都会绕过它（定律 4）。所以命中率的分母必须是
+    **人工复核过的拦截**（`--review tp|fp`），不是拦截总数。
+
+    三条不许：
+      - 没有拦截 → `insufficient-data`（一次没拦过，谈不上命中率，更谈不上「门禁有效」）；
+      - 复核样本 < 5 → `small-sample`，只报计数不给结论（3 次里蒙对 2 次不是 67%）；
+      - 复核没做完就报精度 → 只算已复核部分，并明确写「未复核 n 条」。
+    """
+    p = project / ".csiv" / "state.json"
+    if _json_state(p) == "corrupt":
+        return {"status": "corrupt-state",
+                "note": "state.json 损坏：命中率不可算；先 --repair-state 再从备份恢复"}
+    st = _read_json(p)
+    if not isinstance(st, dict):
+        return {"status": "no-state", "note": "没有可解析的 state.json：门禁未接线或已损坏"}
+    hits = st.get("gate_hits") if isinstance(st.get("gate_hits"), dict) else {}
+    blocked = int(hits.get("blocked") or 0)
+    alarmed = int(hits.get("alarmed") or 0)
+    passed = int(hits.get("passed") or 0)
+    refused = int(hits.get("refused_block") or 0)
+    reviews = [r for r in (st.get("gate_reviews") or []) if isinstance(r, dict)]
+    tp = sum(1 for r in reviews if r.get("judgement") == "true-positive")
+    fp = sum(1 for r in reviews if r.get("judgement") == "false-positive")
+    source = "reviews"
+    if not reviews:
+        # 兼容手写/旧版 state.json：只有计数没有明细时按计数算，并标明来源（计数无法查重，
+        # 也就无法排除重复复核，所以只在明细缺失时兜底）。
+        tp, fp = int(hits.get("truePositive") or 0), int(hits.get("falsePositive") or 0)
+        source = "counters" if (tp or fp) else "none"
+    reviewed = tp + fp
+    base = {"blocked": blocked, "alarmed": alarmed, "passed": passed,
+            "refused_block": refused, "reviewed": reviewed,
+            "truePositive": tp, "falsePositive": fp, "reviewSource": source,
+            "unreviewed": max(blocked - reviewed, 0),
+            "mode": str(st.get("gate_mode") or "").lower() or None,
+            "samples": reviewed}
+    if blocked == 0:
+        return dict(base, status="insufficient-data", precision=None, falsePositiveRate=None,
+                    note="从未拦截过：命中率无分母。先按告警态跑，别急着说门禁有效")
+    if reviewed < MIN_REVIEW_SAMPLES:
+        return dict(base, status="small-sample", precision=None, falsePositiveRate=None,
+                    note="复核样本 %d < %d：只报计数不给结论（蒙对几次不是命中率）"
+                         % (reviewed, MIN_REVIEW_SAMPLES))
+    precision = round(tp / reviewed, 4)
+    fpr = round(fp / reviewed, 4)
+    ok = precision >= MIN_PRECISION and fpr <= MAX_FALSE_POSITIVE
+    return dict(base, status="ok", precision=precision, falsePositiveRate=fpr,
+                upshiftReady=bool(ok),
+                note=("命中率 %.0f%%、误报 %.0f%%：达到升档判据（≥50%% / ≤20%%）"
+                      % (precision * 100, fpr * 100)) if ok else
+                     ("命中率 %.0f%%、误报 %.0f%%：**未达升档判据**（≥50%% / ≤20%%），"
+                      "block 会被绕过" % (precision * 100, fpr * 100)))
+
+
+def review_gate(project: Path, judgement: str, note: str) -> Dict[str, Any]:
+    """给最近一次拦截做人工复核。只认最新那条，且不许重复复核。
+
+    不许重复的理由：复核计数直接进命中率，重复记一次等于人为抬高精度
+    （「同一次误报点两次」就把 50% 抬到 67%）。
+    """
+    p = project / ".csiv" / "state.json"
+    st = _read_json(p)
+    if not isinstance(st, dict):
+        return {"status": "no-state",
+                "note": "没有可解析的 state.json：先接线（接线.py）或修好（--repair-state）"}
+    last = st.get("last_gate") if isinstance(st.get("last_gate"), dict) else {}
+    if last.get("verdict") != "block":
+        return {"status": "nothing-to-review",
+                "note": "最近一次判定不是拦截（verdict=%s）：误报/命中只能记在拦截上"
+                        % (last.get("verdict") or "无")}
+    reviews = [r for r in (st.get("gate_reviews") or []) if isinstance(r, dict)]
+    key = last.get("at")
+    if any(r.get("at") == key for r in reviews):
+        return {"status": "already-reviewed", "at": key,
+                "note": "这条拦截已经复核过：重复记会人为抬高命中率"}
+    reviews.append({"at": key, "mode": last.get("mode"), "judgement": judgement,
+                    "note": note or ""})
+    st["gate_reviews"] = reviews[-200:]
+    hits = st.get("gate_hits") if isinstance(st.get("gate_hits"), dict) else {}
+    key2 = "truePositive" if judgement == "true-positive" else "falsePositive"
+    hits[key2] = int(hits.get(key2) or 0) + 1
+    st["gate_hits"] = hits
+    _write_json_atomic(p, st)
+    return {"status": "recorded", "at": key, "judgement": judgement,
+            "truePositive": hits.get("truePositive", 0),
+            "falsePositive": hits.get("falsePositive", 0),
+            "note": note or ""}
+
+
 def _now() -> str:
     import time
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -196,12 +295,28 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--no-record", action="store_true", help="不写回 state.json（试算）")
     ap.add_argument("--repair-state", action="store_true",
                     help="state.json 损坏时从 .bak 恢复；没有 .bak 则拒绝（不替人猜档位）")
+    ap.add_argument("--effect", action="store_true",
+                    help="只读：按拦截 + 人工复核算命中率/误报率，判是否达到升档判据")
+    ap.add_argument("--review", choices=("tp", "fp"),
+                    help="给最近一次拦截做人工复核：tp=真问题、fp=误报（喂命中率）")
+    ap.add_argument("--note", default="", help="--review 的复核说明（为什么判它误报）")
     args = ap.parse_args(argv)
 
     project = Path(args.project).resolve()
     if not project.is_dir():
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
         return 2
+
+    if args.effect:
+        eff = gate_effect(project)
+        print(json.dumps(eff, ensure_ascii=False))
+        return 0 if eff["status"] in ("ok", "small-sample", "insufficient-data", "no-state") else 2
+
+    if args.review:
+        judgement = "true-positive" if args.review == "tp" else "false-positive"
+        rep = review_gate(project, judgement, args.note)
+        print(json.dumps(rep, ensure_ascii=False))
+        return 0 if rep["status"] == "recorded" else 2
 
     if args.repair_state:
         rep = repair_state(project)

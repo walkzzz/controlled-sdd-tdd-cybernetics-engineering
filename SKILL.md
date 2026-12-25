@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.31.0
+  version: 1.32.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.31.0
+version: 1.32.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -82,6 +82,16 @@ doctor 校验：python3/bash 可用、Skill 脚本与模板齐全、`state.json`
 2. **结束前复盘（必须）**：任何任务在写“完成”之前，运行
    `python3 scripts/事后复盘.py <项目根> --skill <skill根> --task-id <任务号> --level <S|M|L|C>`，
    产出 `.csiv/issues.json` 与 `.csiv/复盘报告.md`。问题数 >0 时，完成声明中必须写明问题数与处置。
+   **存档口径（v1.12）**：脚本按**本次** `--task-id` + **内容指纹**落 `复盘报告-<任务号>-<sha8>.md`：
+   内容相同 → 同名复用，不落第二份；内容不同 → 必落新文件，**永不覆盖**，也不必猜 `-1` / `-2` 序号。
+   滚动 `复盘报告.md` 覆盖前，先把里面的旧内容按它自己的指纹补存一份——覆盖不是删除。
+   人工追加的复盘结论（自我迭代决策、教训）写在脚本跑完之后，追加进**本次那份指纹存档**。
+   曾经的 v1.11（按任务号落档、同名不同内容退 2）能拦残本，但把正常流程拦死了：
+   `task_id` 缺省取项目名，同一项目第二次复盘必然内容不同，于是退 2。
+   **已知限制（v1.12，未修）**：人工节让滚动 ≠ 脚本 body，于是下一轮会把「上一轮 body + 人工节」
+   当成旧内容另存一份指纹副本——同一轮两份存档；老形态 `复盘报告-<任务号>.md` 在场时同样多一份
+   （实测：`out/scratch/r57/test_fingerprint.py`）。修法两处：补存前先比对老名同内容则跳过；
+   或人工节只进指纹存档、滚动留给脚本独占。修好前**不要**把人工节写进滚动。
 3. **自我迭代**：复盘后运行 `python3 scripts/自我迭代.py <项目根> --skill <skill根>` 生成提案；
    带 `--apply` 时才会修改 Skill，且**必须重跑全套回归**，只有“失败数不增、通过数不减”才算收敛，否则自动撤销非文档类变更。
 4. **不收敛不声明完成**：若存在 blocker/major 且迭代未收敛，状态标记为 `retrospective=blocked`，
@@ -277,6 +287,13 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 1. **原子写 + `.bak`**：`state.json` 走 `state.json.tmp` + `os.replace`，改之前把旧版复制成 `state.json.bak`；写一半崩了要么旧版完整、要么新版完整。
 2. **损坏时拒绝覆盖**：`record_hits` 拿到解析不了的 `state.json` 抛 `StateCorrupted`，**不写回**——原件是唯一能证明「原来是 block」的证据。判决照常输出（记账失败不改判决），但结果带 `recorded=false` / `recordFailed`，否则命中率永远是 0，还会被读成「没人被拦说明没风险」。
 3. **能恢复就恢复，不能恢复就明说**：`--repair-state` 从 `.bak` 恢复（`status=repaired` 并回报原 `gate_mode`）；没有 `.bak` 时 `status=no-backup`、退 2，**脚本不替你猜档位**。`corrupt-state` 输出也带 `recover` 字段，直接给出该跑的命令。
+
+**门禁有效性（`度量门.py --effect` / `--review`）**：门禁适配只回答「结构上该不该这么紧」，**有效性得看复核过的命中率**。`gate_hits.blocked` 只证明拦过、不证明拦对——一个全误报的门禁拦得越多越糟，两周后所有人都会绕过它（定律 4）。所以升档判据的分母必须是**人工复核过的拦截**：
+
+1. **复核入口**：`python3 scripts/度量门.py <项目根> --review tp|fp --note "为什么"`。只认 `state.json.last_gate` 里最新那条 `verdict=block`；最近一次不是拦截 → `nothing-to-review` 退 2（误报/命中只能记在拦截上）；同一条（按 `at` 判重）复核两次 → `already-reviewed` 退 2——**重复记一次等于人为抬高精度**（同一次误报点两次就把 50% 抬到 67%）。
+2. **判据（理论 §7.2）**：`--effect` 输出 `precision = tp/(tp+fp)`、`falsePositiveRate = fp/(tp+fp)`；命中率 ≥50% 且误报 ≤20% 才 `upshiftReady=true`，否则明确写「未达升档判据，block 会被绕过」。
+3. **三条不许**：一次没拦过 → `insufficient-data`（命中率无分母，先说门禁有效是编）；复核样本 <5 → `small-sample`（只报计数不给结论，蒙对几次不是命中率）；复核没做完 → 只算已复核部分并报 `unreviewed` 条数。
+4. **回流**：`巡检.py` 周报的成熟度行会带「门禁有效性：命中率 x%、误报 y%（复核 n/m）」，JSON 里是 `gateEffect` 字段。它**刻意不进七定律表**——它是定律 4 的补充证据，不是第 8 条定律（写进表里会被读者和按定律号切段的检查当成新定律，PAT-002 抓到过）。
 
 **变更覆盖率 cΔ 的采集口径**：`cΔ` 只认「覆盖的变更语句 ÷ 变更语句」。先出覆盖率报告（Python：`coverage json -o .csiv/coverage.json`；MoonBit：`moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml`；Java/JS 的 cobertura 报告直接可用），再 `python3 scripts/度量.py <项目根> --input 观测.json --derive-c`：脚本自己跑 `git diff -U0`（或用 `--diff` 指定 diff、`--diff-base main..HEAD` 指定区间），只取新增行 ∩ 报告里的语句行。报告里没有的变更文件计入 `unmeasuredLines`，**不当未覆盖**；变更行全是注释时空行/注释不进语句集，分母为 0 就报「无可判定变更语句」，**不许算成 1.0**。Windows 上报告写反斜杠、git 写斜杠，脚本会归一路径（不归一就会出现「一条都对不上」的假阴性）。
 

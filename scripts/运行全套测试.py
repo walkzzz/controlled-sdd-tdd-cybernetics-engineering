@@ -1965,6 +1965,88 @@ def test_metrics_gate():
         actual=f"{strict['exit_code']}/{good['exit_code']}/{loose['exit_code']}")
 
 
+def test_gate_effect():
+    """EFF-001..005：门禁「有效」不由拦了几次证明，由复核过的命中率证明。
+
+    坑在哪：`gate_hits.blocked` 只说明拦过。一个全误报的门禁拦得越多越糟——两周后
+    所有人都会绕过它（定律 4）。这一组钉住三件不许：没拦过不许说有效、样本不足不许
+    报精度、同一条拦截不许复核两次（重复记等于人为抬高精度）。
+    """
+    gt = SKILL / 'scripts' / '度量门.py'
+
+    def _state(p: Path, blocked: int, tp: int, fp: int) -> None:
+        revs = [{"at": "2026-12-0%dT00:00:00Z" % (i + 1), "judgement": "true-positive"} for i in range(tp)]
+        revs += [{"at": "2026-12-1%dT00:00:00Z" % i, "judgement": "false-positive"} for i in range(fp)]
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "block",
+                                         "gate_hits": {"blocked": blocked, "truePositive": tp,
+                                                       "falsePositive": fp},
+                                         "gate_reviews": revs})
+
+    # EFF-001：6 次拦截、4 真 2 误 → 命中率 67%、误报 33%：达命中率但误报超标，不许升档
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _state(p, 6, 4, 2)
+        r = run(f'{PY} {q(gt)} {q(p)} --effect')
+        o = json.loads(r['stdout'])
+    rec('EFF-001', '门禁有效性', '误报 33% 超 20% 上限：命中率达标也不算可升档',
+        r['exit_code'] == 0 and o['precision'] == 0.6667 and o['falsePositiveRate'] == 0.3333
+        and o['upshiftReady'] is False,
+        {'exit': r['exit_code'], 'precision': o.get('precision'), 'fpr': o.get('falsePositiveRate'),
+         'ready': o.get('upshiftReady')},
+        expected='precision 0.6667 / fpr 0.3333 / upshiftReady False',
+        actual='%s/%s/%s' % (o.get('precision'), o.get('falsePositiveRate'), o.get('upshiftReady')))
+
+    # EFF-002：一次没拦过 → 命中率无分母，绝不给「门禁有效」
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _state(p, 0, 0, 0)
+        r = run(f'{PY} {q(gt)} {q(p)} --effect')
+        o = json.loads(r['stdout'])
+    rec('EFF-002', '门禁有效性', '从未拦截时判 insufficient-data，不给精度数字',
+        r['exit_code'] == 0 and o['status'] == 'insufficient-data' and o['precision'] is None,
+        {'exit': r['exit_code'], 'status': o.get('status'), 'precision': o.get('precision')},
+        expected='insufficient-data / precision null', actual=str(o.get('status')))
+
+    # EFF-003：复核样本 2 < 5 → small-sample，只报计数不给结论
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _state(p, 3, 1, 1)
+        r = run(f'{PY} {q(gt)} {q(p)} --effect')
+        o = json.loads(r['stdout'])
+    rec('EFF-003', '门禁有效性', '复核样本不足时只报计数，不把「蒙对几次」当命中率',
+        r['exit_code'] == 0 and o['status'] == 'small-sample' and o['precision'] is None
+        and o['reviewed'] == 2,
+        {'status': o.get('status'), 'reviewed': o.get('reviewed'), 'precision': o.get('precision')},
+        expected='small-sample / reviewed 2 / precision null', actual=str(o.get('status')))
+
+    # EFF-004：真跑一次 block → --review tp 记录；重复复核同一拦截必须拒
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _m4_project(p, H=0.05, mode='block')
+        r1 = run(f'{PY} {q(gt)} {q(p)}')
+        r2 = run(f'{PY} {q(gt)} {q(p)} --review tp --note "真炸了"')
+        r3 = run(f'{PY} {q(gt)} {q(p)} --review fp')
+        o2 = json.loads(r2['stdout']) if r2['stdout'].strip().startswith('{') else {}
+        o3 = json.loads(r3['stdout']) if r3['stdout'].strip().startswith('{') else {}
+    rec('EFF-004', '门禁有效性', '复核只认最近一次拦截，且同一条拦截不许复核两次',
+        r1['exit_code'] == 3 and o2.get('status') == 'recorded'
+        and o2.get('truePositive') == 1 and r3['exit_code'] == 2
+        and o3.get('status') == 'already-reviewed',
+        {'judge_exit': r1['exit_code'], 'review': o2.get('status'),
+         'dup_exit': r3['exit_code'], 'dup': o3.get('status')},
+        expected='recorded + 重复 already-reviewed 退 2',
+        actual='%s/%s' % (o2.get('status'), o3.get('status')))
+
+    # EFF-005：8 次拦截、7 真 1 误 → 命中率 88%、误报 13%：达升档判据
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _state(p, 8, 7, 1)
+        r = run(f'{PY} {q(gt)} {q(p)} --effect')
+        o = json.loads(r['stdout'])
+    rec('EFF-005', '门禁有效性', '命中率 88%、误报 13%：达到升档判据',
+        r['exit_code'] == 0 and o['status'] == 'ok' and o['upshiftReady'] is True
+        and o['unreviewed'] == 0,
+        {'precision': o.get('precision'), 'fpr': o.get('falsePositiveRate'),
+         'ready': o.get('upshiftReady'), 'unreviewed': o.get('unreviewed')},
+        expected='ok / upshiftReady True / unreviewed 0',
+        actual='%s/%s' % (o.get('status'), o.get('upshiftReady')))
+
+
 def test_gate_state():
     """STA-001..004：门禁自己写 `state.json` 时的原子性、损坏拒绝覆盖与自愈路径。
 
@@ -2177,6 +2259,23 @@ def test_patrol():
         and ('H：—' in r['stdout'] or 'H：—（' in r['stdout']) and '0.0' not in r['stdout'].split('健康度 H')[1][:40],
         {'exit': r['exit_code'], 'head': r['stdout'][:300]},
         expected='exit 3 / 不可测 / H 为 — 而非 0', actual=str(r['exit_code']))
+
+    # PAT-013：门禁有效性必须进周报，但**不能**混进七定律表（它只是定律 4 的补充证据）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _m4_project(p, H=0.05, mode='block')
+        _wj(p / '.csiv' / 'state.json',
+            {"gate_mode": "block", "gate_hits": {"blocked": 8, "truePositive": 7, "falsePositive": 1}})
+        r = run(f'{PY} {q(pt)} {q(p)} --print')
+        ins = _load_script('巡检.py').inspect(p, 'b2b')
+    rec('PAT-013', '巡检', '周报带门禁有效性（命中率/误报率），且不冒充第 8 条定律',
+        '门禁有效性：命中率 88%' in r['stdout'] and '误报 12%' in r['stdout']
+        and (ins.get('gateEffect') or {}).get('status') == 'ok'
+        and '| 8 ' not in r['stdout'],
+        {'has_eff': '门禁有效性：命中率' in r['stdout'],
+         'status': (ins.get('gateEffect') or {}).get('status'),
+         'laws8': '| 8 ' in r['stdout']},
+        expected='周报含命中率 88%/误报 12%；gateEffect ok；无第 8 条定律',
+        actual=str((ins.get('gateEffect') or {}).get('status')))
 
 
 def test_loop_dynamics():
@@ -2873,7 +2972,7 @@ def test_theory_coverage():
         {'total': out.get('total'), 'covered': out.get('covered'),
          'uncovered': out.get('uncovered'),
          'results': '%s/%s' % (out.get('resultsPassed'), out.get('resultsTotal'))},
-        expected='46/46 覆盖、无悬空',
+        expected='48/48 覆盖、无悬空',
         actual=str(out.get('covered')) + '/' + str(out.get('total')))
     shutil.rmtree(d0, ignore_errors=True)
 
@@ -3828,6 +3927,7 @@ def main():
     test_maturity_gate_fit()
     test_metrics_gate()
     test_gate_state()
+    test_gate_effect()
     test_structure_and_wiring()
     test_patrol()
     test_loop_dynamics()

@@ -117,7 +117,8 @@ def find_layers_file(project: Path) -> Optional[Path]:
 
 def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
                mat: Dict[str, Any], loop: Dict[str, Any], cad: Dict[str, Any],
-               th: Dict[str, Any], mutation: Optional[Dict[str, Any]] = None) -> List[Dict[str, str]]:
+               th: Dict[str, Any], mutation: Optional[Dict[str, Any]] = None,
+               project: Optional[Path] = None) -> List[Dict[str, str]]:
     """七定律逐条体检：每条定律映射到一个可算的量，只允许四种结论。
 
     理论的七定律是判读工具，不是口号。这里最需要防的错是「定律总是对的，所以判成立」——
@@ -201,6 +202,10 @@ def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
         "门禁强度超过成熟度会被绕过而不是被执行；偏紧先降级为告警，"
         "偏松则按请求强度用 projected_fit 逐档收紧")
 
+    # 定律 4 的后半段（门禁有效性）刻意**不**塞进七定律表：它是适配判断的补充证据，
+    # 不是第 8 条定律。放进表里会被读者和「按定律号切段」的检查当成新定律（PAT-002 抓过），
+    # 所以只落在周报的成熟度行与 JSON 的 gateEffect 字段里。
+
     # 定律 5：信噪比——f 是噪声的代理量。
     f = L.get("f")
     if not isinstance(f, (int, float)):
@@ -240,7 +245,9 @@ def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
 
 def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     mo, me = _load("成熟度.py"), _load("度量.py")
+    gate_mod = _load("度量门.py")
     mat = mo.assess(project)
+    eff = gate_mod.gate_effect(project)
     corrupt_note = None
     try:
         doc = me.load_history(project)
@@ -419,7 +426,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
     val_entries = [h for h in entries
                    if any(h.get(k) is not None for k, _, _ in SERIES)]
     trend = build_trend(val_entries)
-    laws = laws_table(latest, structure, mat, loop, cad, th, mutation)
+    laws = laws_table(latest, structure, mat, loop, cad, th, mutation, project)
 
     if latest is None:
         verdict = "insufficient-data"
@@ -432,6 +439,10 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
             "tfb": (latest or {}).get("tfb"), "samples": len(hist),
             "maturity": {"level": mat["level"], "gate_fit": mat["gate_fit"],
                          "gate_strength": mat["gate_strength"]},
+            "gateEffect": {"status": eff.get("status"), "precision": eff.get("precision"),
+                           "falsePositiveRate": eff.get("falsePositiveRate"),
+                           "blocked": eff.get("blocked"), "reviewed": eff.get("reviewed"),
+                           "upshiftReady": eff.get("upshiftReady"), "note": eff.get("note")},
             "gaps": mat.get("gaps") or [], "structure": structure, "loopValue": loop,
             "cadence": cad, "fiveQuestions": five, "findings": findings,
             "historyVerification": {"status": hv.get("status"),
@@ -458,7 +469,17 @@ def render(r: Dict[str, Any]) -> str:
         L.append("| %s | 缺 | %s |" % (g["layer"], g["note"]))
     if not r["gaps"]:
         L.append("| L1–L4 | 齐 | 无 |")
-    L += ["", "成熟度：**%s**；门禁适配：%s" % (r["maturity"]["level"], r["maturity"]["gate_fit"]), "",
+    ge = r.get("gateEffect") or {}
+    eff_line = {"ok": "命中率 %.0f%%、误报 %.0f%%（复核 %d/%d，%s）"
+                      % ((ge.get("precision") or 0) * 100, (ge.get("falsePositiveRate") or 0) * 100,
+                         ge.get("reviewed") or 0, ge.get("blocked") or 0,
+                         "可升档" if ge.get("upshiftReady") else "未达升档判据"),
+                "small-sample": "复核样本不足（%d/%d），不给命中率结论"
+                                % (ge.get("reviewed") or 0, ge.get("blocked") or 0),
+                "insufficient-data": "从未拦截，命中率无分母"}.get(
+                    ge.get("status"), "门禁统计不可用（%s）" % (ge.get("status") or "无"))
+    L += ["", "成熟度：**%s**；门禁适配：%s；门禁有效性：%s"
+          % (r["maturity"]["level"], r["maturity"]["gate_fit"], eff_line), "",
           "## 结构（定律 2）", "",
           ("未提供分层统计，形状不判定。" if r["structure"].get("status") == "unmeasured" else
            ("分层统计已就位但没填数（%s）：形状不判定，回去把 count/minutes/asserts 填上。"
