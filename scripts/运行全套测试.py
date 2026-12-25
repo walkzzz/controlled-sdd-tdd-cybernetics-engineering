@@ -2304,6 +2304,55 @@ def test_layers_skeleton():
         expected='⑥ unknown（槽位空≠没有用例）', actual=out['found']['⑥']['status'])
 
 
+def test_layer_bridge_gaps():
+    """MAT-004 + STR-004 + PAT-009：三处「路径和文案」的坑，都是把「没数据」说成别的样子。
+
+    MAT-004：`.csiv/metrics.json` 存在但 history 为空，缺口文案却说「没有 metrics.json」——
+    按文案去重跑接线，什么都不会变，人会以为工具坏了。
+    STR-004：结构体检只收文件路径，给项目根目录会得到「Permission denied」（指目录当文件读）。
+    PAT-009：分层里没采到单测时长，周报印「None 分钟」——看起来像测量结果，其实是空。
+    """
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": []})
+        mo = _load_script('成熟度.py')
+        l2 = mo.probe_l2(p)
+        l3 = _load_script('成熟度.py').probe_l2(Path(d) / 'nope')
+    rec('MAT-004', '成熟度', 'L2 缺口文案区分「文件不存在」与「文件存在但无样本」',
+        l2['present'] is False and '存在但 history 为空' in l2['note']
+        and '没有 .csiv/metrics.json' in l3['note'],
+        {'existingButEmpty': l2['note'], 'noFile': l3['note']},
+        expected='空档案说明「已接线、未落盘」', actual=l2['note'][:40])
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'layers.json', {"unit": {"count": 40, "minutes": 2, "asserts": 80},
+                                          "api": {"count": 20, "minutes": 3, "asserts": 40},
+                                          "e2e": {"count": 2, "minutes": 4, "asserts": 4}})
+        r = run(f'{PY} {q(SKILL/"scripts"/"结构体检.py")} {q(p)} --json')
+        out = json.loads(r['stdout'])
+        r2 = run(f'{PY} {q(SKILL/"scripts"/"结构体检.py")} {q(p)}/nowhere')
+    rec('STR-004', '结构体检', '可直接给项目根目录，自动找到 .csiv/layers.json',
+        r['exit_code'] == 0 and out['status'] == 'ok' and out['total'] == 62
+        and r2['exit_code'] == 2 and '路径不存在或目录里没有分层统计文件' in json.loads(r2['stdout'])['reason'],
+        {'total': out['total'], 'noDirReason': json.loads(r2['stdout'])['reason']},
+        expected='目录入参 → 自动发现；空目录 → 退 2 且说明', actual=str(out['status']))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'layers.json', {"unit": {"count": 50, "minutes": None, "asserts": 100},
+                                          "api": {"count": 10, "minutes": None, "asserts": 20}})
+        xj = _load_script('巡检.py')
+        text = xj.render(xj.inspect(p, 'internal'))
+    rec('PAT-009', '巡检', '未采到单测时长时写「未采集」，不印 None 冒充测量值',
+        '未采集' in text and '单测时长：None' not in text,
+        {'hit': '未采集' in text},
+        expected='单测时长：未采集（…）', actual='None' if '单测时长：None' in text else '未采集')
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2334,6 +2383,7 @@ def main():
     test_density_and_mttr()
     test_trend_and_autolayers()
     test_layers_skeleton()
+    test_layer_bridge_gaps()
     test_license_terms()
     test_line_endings()
     test_retro_close()

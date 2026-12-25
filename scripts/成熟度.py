@@ -66,8 +66,16 @@ def probe_l1(project: Path) -> Dict[str, Any]:
 
 
 def probe_l2(project: Path) -> Dict[str, Any]:
+    """L2 只看「有没有可用的 H 样本」，但缺口文案必须分清两种空。
+
+    「没有 metrics.json」和「有 metrics.json 但 history 为空」的补救动作不同：
+    前者是没接线，后者是接了线但每次测量都因骨架项缺失而 status!=ok、没落盘。
+    把后者说成前者，会让人去重复已经做过的事，然后以为工具坏了。
+    """
+    empty_seen: Optional[str] = None
     for rel in (".csiv/metrics.json", "docs/metrics.json", ".csiv/度量.json"):
-        doc = _read_json(project / rel)
+        p = project / rel
+        doc = _read_json(p)
         hist = (doc or {}).get("history") if isinstance(doc, dict) else None
         if hist:
             ok = [h for h in hist if isinstance(h, dict) and h.get("H") is not None]
@@ -79,8 +87,14 @@ def probe_l2(project: Path) -> Dict[str, Any]:
         if isinstance(doc, dict) and doc.get("H") is not None:
             return {"present": True, "samples": 1, "path": rel,
                     "latestH": doc.get("H"), "note": "单次样例（%s），无历史趋势" % rel}
+        if p.exists():
+            empty_seen = rel if empty_seen is None else empty_seen
+    if empty_seen:
+        return {"present": False, "samples": 0, "path": empty_seen,
+                "note": "%s 存在但 history 为空：接线做了，测量还没成功落盘一次"
+                        "（度量.py 只在 status=ok 时写历史，看它输出的缺口项）" % empty_seen}
     return {"present": False, "samples": 0,
-            "note": "没有 .csiv/metrics.json（先跑 度量.py --write）"} 
+            "note": "没有 .csiv/metrics.json（先跑 接线.py --apply，再跑 度量.py --write）"}
 
 
 def probe_l3(project: Path) -> Dict[str, Any]:

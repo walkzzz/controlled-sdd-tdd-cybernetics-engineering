@@ -144,14 +144,45 @@ def assess(counts: Dict[str, Dict[str, Optional[float]]]) -> Dict[str, Any]:
             "counts": counts, "failureModes": failures, "actions": actions}
 
 
+LAYERS_CANDIDATES = (".csiv/layers.json", ".csiv/层级统计.json", "layers.json", "层级统计.json")
+
+
+def resolve_input(target: str) -> Optional[str]:
+    """允许直接给项目根：去里面找已知的分层统计文件名。
+
+    为什么不让用户自己拼路径：路径拼错会得到「输入不可解析: Permission denied」——
+    看着像权限问题，其实是指着一个目录去读文件。工具该自己认路。
+    """
+    p = Path(target)
+    if not p.exists():
+        return None
+    if p.is_dir():
+        for rel in LAYERS_CANDIDATES:
+            cand = p / rel
+            if cand.is_file():
+                return str(cand)
+        return None
+    return str(p)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     _utf8_stdio()
     ap = argparse.ArgumentParser(description="测试层级结构体检（定律 2 + §8 结构倒挂）")
-    ap.add_argument("input", help="层级统计 JSON，或 - 表示 stdin")
+    ap.add_argument("input", help="层级统计 JSON、项目根目录（自动找 .csiv/layers.json），或 - 表示 stdin")
     ap.add_argument("--json", action="store_true", help="只输出 JSON")
     args = ap.parse_args(argv)
     try:
-        text = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
+        if args.input == "-":
+            text = sys.stdin.read()
+        else:
+            path = resolve_input(args.input)
+            if path is None:
+                print(json.dumps({"status": "error",
+                                  "reason": "路径不存在或目录里没有分层统计文件（候选：%s）：%s"
+                                            % (" / ".join(LAYERS_CANDIDATES), args.input)},
+                                 ensure_ascii=False))
+                return 2
+            text = Path(path).read_text(encoding="utf-8")
         raw = json.loads(text)
     except (OSError, ValueError) as exc:
         print(json.dumps({"status": "error", "reason": "输入不可解析: %s" % exc}, ensure_ascii=False))

@@ -268,11 +268,13 @@ def render(r: Dict[str, Any]) -> str:
            ("分层统计已就位但没填数（%s）：形状不判定，回去把 count/minutes/asserts 填上。"
             % (r["structure"].get("reason") or "槽位为空")
             if r["structure"].get("status") == "insufficient-data" else
-            "- 形状：%s（e2e %.0f%% / 单测 %.0f%%）\n- 断言密度：%s\n- 单测时长：%s 分钟"
+            "- 形状：%s（e2e %.0f%% / 单测 %.0f%%）\n- 断言密度：%s\n- 单测时长：%s"
             % (r["structure"]["shape"], r["structure"]["e2eShare"] * 100,
                r["structure"]["unitShare"] * 100,
                r["structure"].get("assertDensity"),
-               r["structure"].get("unitMinutes")))), ""]
+               ("未采集（测试框架只报整体耗时时，别拿总时长冒充单测时长）"
+                if r["structure"].get("unitMinutes") is None
+                else "%.1f 分钟" % r["structure"]["unitMinutes"])))), ""]
 
     # 状态向量趋势：H 涨了不等于每项都在好转，必须逐项看方向。
     def _fmt(v, key):
