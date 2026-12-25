@@ -3100,6 +3100,28 @@ def test_auto_close():
         actual=str({k: v.get('status') for k, v in js.items()}))
 
 
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        long_res = ('复核：已修。证据 node scripts/check_licensing.mjs exit 0 PASS 27/27；'
+                    '沉淀为门禁 LIC7.b 与回归用例 3 条，防止「工具链 NOTICE 漂移」再次被漏检。')
+        seed(p)
+        jp = p / '.csiv' / 'issues.json'
+        doc = json.loads(jp.read_text(encoding='utf-8'))
+        for r in doc['issues']:
+            if r['summary'] == '已修并补用例':
+                r['resolution'] = long_res
+        jp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n',
+                      encoding='utf-8', newline='\n')
+        run(f'{PY} {q(SKILL/"scripts"/"关闭问题.py")} {q(p)} --auto --apply')
+        got = json.loads(jp.read_text(encoding='utf-8'))['issues']
+        stored = [r.get('resolution') for r in got if r.get('summary') == '已修并补用例'][0]
+    rec('AUTO-004', '关闭', '--auto 写盘落完整处置说明（不得用 80 字预览截断证据）',
+        stored == long_res and len(stored) > 80,
+        {'len': len(stored or ''), 'head': (stored or '')[:40]},
+        expected='落盘 resolution == 台账原文（>80 字完整保留）',
+        actual='len=%d tail=%s' % (len(stored or ''), (stored or '')[-20:]))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')

@@ -110,6 +110,26 @@ def triage(proj):
                         "待补沉淀的补一句用例/规则/门禁；待判的逐条判断是否已修"}
 
 
+def _full_resolutions(proj):
+    """回读台账里的**完整**处置说明——`--auto` 写盘不能用 triage 的 80 字预览。
+
+    2026-12-25 实测缺陷：triage() 为了报告好看把 resolution 截到 res[:80]，
+    `--auto` 直接把它当写入值，于是关闭时落盘的处置说明**被截断**——
+    审计时看不到证据，同类缺陷下次回来也查不到当初是怎么判的。
+    预览只用于展示，写盘必须回读原文。
+    """
+    jp, rows = _ledger_json(proj)
+    out = {}
+    for r in rows or []:
+        rid = str(r.get("id"))
+        if not rid or rid == "None":
+            continue
+        res = str(r.get("resolution") or "").strip()
+        if res:
+            out[rid] = res
+    return out
+
+
 def _close(proj, pairs, dry_run, strict, tag=""):
     """把 {id: resolution} 落到两本台账。返回 (payload, exit_code)。"""
     jl = proj / ".csiv" / "issues.jsonl"
@@ -220,7 +240,9 @@ def main():
         if t.get("status") != "ok":
             print(json.dumps(t, ensure_ascii=False))
             return 2
-        pairs = {str(c["id"]): str(c.get("resolution") or "") for c in t["closable"]}
+        full = _full_resolutions(proj)
+        pairs = {str(c["id"]): (full.get(str(c["id"])) or str(c.get("resolution") or ""))
+                 for c in t["closable"]}
         if not pairs:
             print(json.dumps({"status": "nothing-closable", "open": t.get("open"),
                               "needsAsset": len(t.get("needsAsset") or []),
