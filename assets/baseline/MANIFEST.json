@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-25T03:56:40Z",
+  "generated": "2026-12-25T03:59:25Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -29,11 +29,11 @@
     "scripts/sync_publish.py": "446f917563b6ee3d3df2699a5cc992fed6e35328191483eae18aef15d60b07d6",
     "scripts/事后复盘.py": "e0094d927e906edb1ba070b3dce0922c1fd1172854bbda080d08df6cf79fdbc4",
     "scripts/关闭问题.py": "c703c0c0c0ceb5b326090b9bad7c0664aecc35d0d89184b152915b649525921b",
-    "scripts/自愈.py": "6fe4678eaf081b73cb6e42eecf266efe93afa247682a48e28dba6f5ab257f94a",
+    "scripts/自愈.py": "1bf18bd9330ff6de978277e701e8a4fdd4ec629508e7a0c85efa5432bb7db10e",
     "scripts/自我迭代.py": "57b4133c872af34cddfa2981c59338c343c75d8b4b11ab1b22e5de19aac17a82",
     "scripts/记录问题.py": "c25de8f072c735a2aa9cfebd4555f6d13cf5fbc1fd7d05ed39d096a0712e3b76",
-    "scripts/运行全套测试.py": "c0979aea0120b98a2e14609f1a0524873035024e5538c599ca4fd6e02bd39fd0",
-    "SKILL.md": "6e036d9b8e711543ac67424a1f711c8d469b9262eadd5b901b588c342db41217",
-    "变更记录.md": "a9af9dcc4ecfc337da9d92d3a9c1beba78f2f0b19e4b7e04ecd4134b8eb1699b"
+    "scripts/运行全套测试.py": "49f6e93c67175bc45ad055df4d3f78f4e345eaa28b14593ee09569d5e477ae77",
+    "SKILL.md": "6c0a03cf2c3e02f54d212bc1f7761d5a1cb65d3d7dfb093d82f4b862af3349d0",
+    "变更记录.md": "26e5a5e659212f5e9e0b190f14e6233affa863b7af7339c14bc22fae0ed026ab"
   }
 }

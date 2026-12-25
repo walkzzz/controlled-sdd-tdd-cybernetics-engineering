@@ -351,6 +351,35 @@ def test_heal():
             fp = ''
         rec('HEAL-013', '自愈', 'integrity 输出基线指纹', r['exit_code'] == 0 and len(fp) == 64, r,
             expected='64位sha256', actual=fp[:16])
+        # H-014 snapshot 必须幂等：内容没变就不该重写 MANIFEST。
+        # 实测（2026-12-25）：发布链自己跑一次 snapshot 就把 assets/baseline/MANIFEST.json
+        # 改成脏文件（diff 只有 generated 一个字段），每次发布都得多交付一次无意义提交。
+        root3 = Path(d) / "idem case"
+        shutil.copytree(SKILL, root3)
+        hs3 = root3 / "scripts/heal.sh"
+        mf3 = root3 / "assets" / "baseline" / "MANIFEST.json"
+        r1 = run(f"bash {q(hs3)} snapshot")
+        first = mf3.read_bytes()
+        r2 = run(f"bash {q(hs3)} snapshot")
+        second = mf3.read_bytes()
+        rec('HEAL-014', '自愈', 'snapshot 幂等：内容未变时 MANIFEST 字节不变',
+            r1['exit_code'] == 0 and r2['exit_code'] == 0 and first == second,
+            {'first_sha': hashlib.sha256(first).hexdigest()[:16],
+             'second_sha': hashlib.sha256(second).hexdigest()[:16],
+             'out2': (r2['stdout'] + r2['stderr']).strip()[-120:]},
+            expected='两次 snapshot 后 MANIFEST 字节完全相同',
+            actual='相同' if first == second else '被重写')
+        # H-015 但内容真变了就必须重写（否则基线会僵死在旧内容上）
+        (root3 / "references" / "workflow.md").write_text(
+            (root3 / "references" / "workflow.md").read_text(encoding='utf-8') + "\n<!-- v2 -->\n",
+            encoding='utf-8')
+        r3 = run(f"bash {q(hs3)} snapshot")
+        m3 = json.loads(mf3.read_text(encoding='utf-8'))
+        want = hashlib.sha256((root3 / "references" / "workflow.md").read_bytes()).hexdigest()
+        rec('HEAL-015', '自愈', '内容变化时 snapshot 仍能更新基线',
+            r3['exit_code'] == 0 and m3['files']['references/workflow.md'] == want,
+            {'expect': want[:16], 'got': m3['files']['references/workflow.md'][:16]},
+            expected='基线条目跟随新内容', actual='已更新' if m3['files']['references/workflow.md'] == want else '未更新')
 
 def test_gate_isolated():
     """每个门禁用例独立干净目录，消除 v1.1 的残留污染。"""

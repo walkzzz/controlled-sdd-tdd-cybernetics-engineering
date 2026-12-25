@@ -226,6 +226,17 @@ def cmd_snapshot(force: bool) -> int:
             print(f"      旧基线：生成于 {prev['generated']}，条目 {len(prev['files'])} 个", file=sys.stderr)
         print("      先 `bash scripts/heal.sh restore <文件>` 找回；确属有意删除再加 --force", file=sys.stderr)
         return 1
+    # 幂等：内容与基线逐字节相同且副本完好时，不要重写 MANIFEST。
+    # 原先每次 snapshot 都刷新 generated，导致「发布链自己跑一次 snapshot」就把
+    # assets/baseline/MANIFEST.json 改成脏文件（实测：发布 1.4.22 后 git 立刻多出一处
+    # 仅 generated 变化的 diff），每次发布都要额外交付一次无意义提交。
+    new = {rel: sha(ROOT / rel) for rel in files}
+    store_ok = STORE.exists() and all(
+        (STORE / rel).exists() and sha(STORE / rel) == new[rel] for rel in files)
+    if prev.get("files") == new and store_ok:
+        print(f"自愈: 基线内容未变（{len(new)} 个文件），保持不变"
+              f"（generated 仍为 {prev.get('generated', '-')}）")
+        return 0
     if STORE.exists():
         shutil.rmtree(STORE)
     STORE.mkdir(parents=True)
@@ -235,7 +246,7 @@ def cmd_snapshot(force: bool) -> int:
         dst = STORE / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, dst)
-        manifest["files"][rel] = sha(dst)
+        manifest["files"][rel] = new[rel]
     MANIFEST.parent.mkdir(parents=True, exist_ok=True)
     MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(f"自愈: 基线已重建，覆盖 {len(manifest['files'])} 个文件 -> {MANIFEST}")
