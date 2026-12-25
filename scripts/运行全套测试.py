@@ -1246,6 +1246,89 @@ def test_license_terms():
         actual=f"is_mit={is_mit} in_package={in_pkg} bare={len(bare)} clause={claused}")
 
 
+def test_publish_failure_classes():
+    """PUB-001..004：发布失败必须先分类，再决定要不要重试。
+
+    2026-12-25 真实事故：`400 {"error": "不允许的文件类型: LICENSE"}` 与
+    `WinError 10060` 都落到同一个 `status: failed`，我先当网络问题重试了一次——
+    对 400 重试一百次也是同一个 400；反过来网络抖动若只试一次，就会把「抖动」记成「发布失败」。
+    这两类必须分开：确定性拒绝给 hint 且**不重试**，网络类退避重试且有上限。
+    """
+    spec = importlib.util.spec_from_file_location("csiv_sp_pub", SKILL / 'scripts/sync_publish.py')
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+
+    kind400, code400, hint400 = sp.classify_publish_failure(
+        1, '', '{"success": false, "status": 400, "error": "不允许的文件类型: LICENSE"}')
+    rec('PUB-001', '发布', '400 不允许的文件类型 -> 判为确定性拒绝且给出可执行 hint',
+        kind400 == 'deterministic' and code400 == '400' and 'pkg_excluded' in hint400,
+        {'kind': kind400, 'code': code400, 'hint': hint400[:60]},
+        expected='deterministic / 400 / hint 指向 pkg_excluded',
+        actual=f"{kind400}/{code400}")
+
+    kind_none, _, hint_none = sp.classify_publish_failure(
+        1, '', 'Error: 未登录。请先执行: skillhub login --key skh_xxx')
+    kind_ver, _, hint_ver = sp.classify_publish_failure(
+        1, '{"status": 409, "error": "VERSION_EXISTS"}', '')
+    rec('PUB-002', '发布', '未登录/版本已存在 -> 确定性拒绝，且不误导成网络问题',
+        kind_none == 'deterministic' and 'login' in hint_none
+        and kind_ver == 'deterministic' and 'version' in hint_ver,
+        {'login_kind': kind_none, 'login_hint': hint_none[:40],
+         'version_kind': kind_ver, 'version_hint': hint_ver[:40]},
+        expected='两条都 deterministic，hint 分别指向 login / 升 version',
+        actual=f"{kind_none}/{kind_ver}")
+
+    kind_net, _, _ = sp.classify_publish_failure(
+        1, '', 'Error: 网络错误: [WinError 10060] 由于连接方在一段时间后没有正确答复')
+    kind_5xx, _, _ = sp.classify_publish_failure(1, '{"status": 502}', '')
+    kind_odd, _, _ = sp.classify_publish_failure(1, '', 'something nobody expected')
+    rec('PUB-003', '发布', '网络错误/5xx 可重试；无法归类的 unknown 一律不重试',
+        kind_net == 'retryable' and kind_5xx == 'retryable' and kind_odd == 'unknown',
+        {'network': kind_net, '5xx': kind_5xx, 'unknown': kind_odd},
+        expected='retryable / retryable / unknown',
+        actual=f"{kind_net}/{kind_5xx}/{kind_odd}")
+
+    # PUB-004 真的跑一遍重试循环：确定性失败只尝试 1 次；网络失败重试到上限；
+    #         第二次成功时不应该再睡第三次。
+    real_run, real_sleep = sp.run, sp._sleep
+    sleeps = []
+
+    def fake_run_factory(results):
+        seq = list(results)
+
+        def _fake(cmd, cwd=None, timeout=600):
+            return seq.pop(0) if seq else (0, '', '')
+        return _fake
+
+    try:
+        sp._sleep = lambda s: sleeps.append(s)
+        sp.run = fake_run_factory([(1, '', '{"status": 400, "error": "不允许的文件类型: LICENSE"}')])
+        sleeps.clear()
+        rc1, _, _, m1 = sp.publish_attempt(['x'])
+        no_retry_400 = rc1 != 0 and len(m1['attempts']) == 1 and sleeps == []
+
+        net = (1, '', 'Error: 网络错误: [WinError 10060] 连接失败')
+        sp.run = fake_run_factory([net, net, net])
+        sleeps.clear()
+        rc2, _, _, m2 = sp.publish_attempt(['x'])
+        bounded = rc2 != 0 and len(m2['attempts']) == 3 and len(sleeps) == 2 \
+            and m2['kind'] == 'retryable'
+
+        sp.run = fake_run_factory([net, (0, '{"ok": true}', '')])
+        sleeps.clear()
+        rc3, _, _, m3 = sp.publish_attempt(['x'])
+        recovers = rc3 == 0 and len(m3['attempts']) == 2 and len(sleeps) == 1
+    finally:
+        sp.run, sp._sleep = real_run, real_sleep
+
+    rec('PUB-004', '发布', '重试循环：400 不重试；网络失败有界重试；二次成功即止',
+        no_retry_400 and bounded and recovers,
+        {'no_retry_400': no_retry_400, 'bounded_3_attempts': bounded,
+         'recover_on_2nd': recovers, 'sleeps': sleeps},
+        expected='400->1 次；网络->3 次(睡 2 次)；第 2 次成功->2 次(睡 1 次)',
+        actual=f"400={no_retry_400} bounded={bounded} recover={recovers}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1258,6 +1341,7 @@ def main():
     test_pack_hygiene()
     test_pack_hygiene_meta()
     test_remote_fallback()
+    test_publish_failure_classes()
     test_license_terms()
     test_line_endings()
     test_retro_close()

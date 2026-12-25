@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.31
+  version: 1.4.32
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.31
+version: 1.4.32
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -39,6 +39,11 @@ version: 1.4.31
 4. 发布门禁链：doctor → 技能全套回归 → `heal.sh verify/snapshot/integrity` → `skillhub publish --dry-run` → 发布 → 远端版本复核；任一失败即停，绝不发布未过门禁的包。
 5. **发布归属**：回执 `~/.skillhub/csiv_publish_receipts.json` 除版本与 `versionId` 外，还记 `contentFingerprint`（打包内容指纹）、`fileCount`、`zipBytes`、`uploadedAt`、`uploadedFrom`（哪个目录发的）与最近 10 条 `history`。判断「远端那个版本号上是不是我这份内容」只认指纹，不认版本号，也不认回执文件时间戳。
 5. 自动安装链：`skillhub search` 查远端版本 → `skillhub install --force` → 复核 `_meta.json` 版本 → `heal.sh verify` + `doctor.sh`；失败则 `--heal` 后复验并如实报告。
+6. **发布失败先分类，再决定要不要重试**：`do_publish` / `do_upgrade` 的失败结果除 `detail` 外必带 `failure_kind`（`deterministic|retryable|unknown`）、`failure_code`、`retryable`、`hint`、`attempts`（每次尝试的 rc 与归类）。
+   - `deterministic`：对包/版本/凭据的确定性拒绝 —— `400 不允许的文件类型`、`409 VERSION_EXISTS`、`未登录`、无权限。**禁止重试**，重试一百次还是同一个拒绝，只按 `hint` 改包、改版本号或重新登录。
+   - `retryable`：网络类与 5xx（`WinError 10060`、超时、`502`）。退避 `5s / 15s / 30s`，最多 3 次，任一次成功即止。
+   - `unknown`：**不重试**。不认识就不拿平台限流去赌，只报 `detail` 交人判断。
+   - 代价记录（2026-12-25）：`400 不允许的文件类型: LICENSE` 当时落在与网络失败同一个 `status: failed` 上，我按网络问题重试了一次，白等一轮；把两类混在一起，等于让「改了才能过」和「再等一下就好」共用同一个处置动作。
 
 ### 0.2 doctor（加载即自检，硬门）
 

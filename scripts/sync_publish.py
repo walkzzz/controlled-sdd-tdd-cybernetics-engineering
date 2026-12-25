@@ -70,6 +70,72 @@ def run(cmd: List[str], cwd: Optional[Path] = None, timeout: int = 600) -> Tuple
         return 2, "", str(exc)
 
 
+# ---------- 发布失败分类与有界重试 ----------
+# 2026-12-25 实测教训：`400 不允许的文件类型: LICENSE` 与 `WinError 10060` 都落到同一个
+# `status: failed`，人只能靠 detail 猜。我先误判成网络问题重试了一次，重试对 400 毫无意义；
+# 反过来，网络超时若只试一次就会把「抖动」记成「发布失败」。
+# 所以先把失败分成两类：确定性拒绝（改了才能过，禁止重试）/ 可重试（退避重试，有上限）。
+_PUBLISH_ATTEMPTS = 3
+_PUBLISH_BACKOFF = (5, 15, 30)
+_sleep = time.sleep
+
+# 确定性拒绝的特征串 → 可执行的下一步。命中即不重试：同一个包再发一百次也是同一个 400。
+_DETERMINISTIC_HINTS = (
+    ("不允许的文件类型",
+     "包里有平台白名单外的文件（无扩展名最常见，如 LICENSE）；把它加进 pkg_excluded，"
+     "不要靠重试，也不要改平台"),
+    ("VERSION_EXISTS",
+     "同版本号已存在（常见于另一条执行线先发了同号）；升 version 再发，重试无用"),
+    ("未登录",
+     "未登录或凭据过期：先跑 skillhub auth login --token …；这不是网络问题，重试无用"),
+    ("没有权限", "当前账号无权发布到该 namespace；换有权限的账号，重试无用"),
+    ("无权限", "当前账号无权发布到该 namespace；换有权限的账号，重试无用"),
+    ("不允许的版本", "平台不接受该版本号；按 detail 调整 version，重试无用"),
+)
+
+
+def classify_publish_failure(rc: int, out: str, err: str) -> Tuple[str, str, str]:
+    """【中】把发布失败分成 (kind, code, hint)：deterministic / retryable / unknown。
+
+    unknown 明确**不重试**：不认识就宁可视作确定性，也不拿平台的限流去赌。
+    """
+    text = ((out or "") + "\n" + (err or "")).strip()
+    low = text.lower()
+    m = re.search(r'"status"\s*:\s*(\d{3})', text)
+    code = m.group(1) if m else ""
+    for marker, hint in _DETERMINISTIC_HINTS:
+        if marker in text:
+            return "deterministic", code or marker, hint
+    if code.startswith("4"):
+        return "deterministic", code, "平台 4xx 拒绝：重试不会变，按 detail 改包或改版本号"
+    if code.startswith("5"):
+        return "retryable", code, "平台 5xx：可退避重试"
+    if rc == 124 or any(k in low for k in ("winerror", "timed out", "timeout", "connection",
+                                          "econnreset", "网络错误", "temporarily",
+                                          "max retries", "ssl")):
+        return "retryable", code or "network", "网络类失败：可退避重试"
+    return "unknown", code, "无法归类：按 detail 人工判断（不自动重试）"
+
+
+def publish_attempt(cmd: List[str], timeout: int = 300) -> Tuple[int, str, str, Dict[str, Any]]:
+    """【中】执行发布命令，仅对可重试失败做有界退避重试，并把每次尝试记进 attempts。"""
+    attempts: List[Dict[str, Any]] = []
+    last = (2, "", "")
+    for i in range(_PUBLISH_ATTEMPTS):
+        rc, out, err = run(cmd, timeout=timeout)
+        if rc == 0:
+            attempts.append({"try": i + 1, "rc": 0, "kind": "ok"})
+            return rc, out, err, {"attempts": attempts, "kind": "ok"}
+        kind, code, hint = classify_publish_failure(rc, out, err)
+        attempts.append({"try": i + 1, "rc": rc, "kind": kind, "code": code,
+                         "detail": (out + err)[-400:]})
+        last = (rc, out, err)
+        if kind != "retryable" or i == _PUBLISH_ATTEMPTS - 1:
+            return rc, out, err, {"attempts": attempts, "kind": kind, "code": code, "hint": hint}
+        _sleep(_PUBLISH_BACKOFF[min(i, len(_PUBLISH_BACKOFF) - 1)])
+    return last[0], last[1], last[2], {"attempts": attempts, "kind": "unknown"}
+
+
 def bash_runtime() -> Tuple[str, str]:
     """【中】探测可用的 bash 运行时与盘符映射风格（msys /c 或 WSL /mnt/c），结果进程内缓存。"""
     global _BASH_RT
@@ -611,9 +677,16 @@ def do_publish(skill_root: Path, project_root: Path, version: Tuple[int, int, in
                "--changelog", changelog_for(skill_root, v_s), "--json"])
     if dry_run:
         cmd.append("--dry-run")
-    rc, out, err = run(cmd, timeout=300)
+    rc, out, err, attempt_meta = publish_attempt(cmd, timeout=300)
     if rc != 0:
-        return {"action": "publish", "status": "failed", "reason": "skillhub publish 失败",
+        kind = attempt_meta.get("kind", "unknown")
+        # 确定性拒绝不要再试：把「该改什么」直接写成 hint，而不是让人从 detail 里猜。
+        return {"action": "publish", "status": "failed",
+                "reason": "skillhub publish 失败（%s，共 %d 次尝试）"
+                          % (kind, len(attempt_meta.get("attempts") or [])),
+                "failure_kind": kind, "failure_code": attempt_meta.get("code"),
+                "retryable": kind == "retryable", "hint": attempt_meta.get("hint"),
+                "attempts": attempt_meta.get("attempts"),
                 "detail": (out + err)[-1200:], "zip": str(out_zip), "gates": gates}
     published = None
     for line in out.splitlines():
@@ -667,9 +740,12 @@ def do_upgrade(skill_root: Path, project_root: Path, remote: Tuple[int, int, int
         return {"action": "upgrade", "status": "dry-run", "from": l_s, "to": r_s,
                 "command": cli(["install", SLUG, "--dir", str(detect_install_dir(skill_root)), "--force"])}
     install_dir = detect_install_dir(skill_root)
-    rc, out, err = run(cli(["install", SLUG, "--dir", str(install_dir), "--force", "--json"]), timeout=300)
+    rc, out, err, attempt_meta = publish_attempt(
+        cli(["install", SLUG, "--dir", str(install_dir), "--force", "--json"]), timeout=300)
     if rc != 0:
         return {"action": "upgrade", "status": "failed", "from": l_s, "to": r_s,
+                "failure_kind": attempt_meta.get("kind"), "retryable": attempt_meta.get("kind") == "retryable",
+                "hint": attempt_meta.get("hint"), "attempts": attempt_meta.get("attempts"),
                 "detail": (out + err)[-1200:]}
     new_ver, _ = local_version(skill_root)
     if new_ver != remote:
