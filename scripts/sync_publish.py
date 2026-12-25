@@ -140,14 +140,32 @@ def publish_attempt(cmd: List[str], timeout: int = 300) -> Tuple[int, str, str, 
 
 
 def bash_runtime() -> Tuple[str, str]:
-    """【中】探测可用的 bash 运行时与盘符映射风格（msys /c 或 WSL /mnt/c），结果进程内缓存。"""
+    """【中】探测可用的 bash 运行时与盘符映射风格（msys /c 或 WSL /mnt/c），结果进程内缓存。
+
+    2026-12-25 实测缺陷：Windows 上 `shutil.which("bash")` 可能先命中
+    `C:/Windows/System32/bash.exe`（WSL 启动器，未装发行版时只会打印一段中文提示
+    并以非 0 退出）。此时旧代码的探测分支把 style 判成 msys 却仍旧用这个 WSL
+    `bash` 去执行 `/c/...` 路径 —— 于是 doctor_before 直接 fail，发布被拦下，
+    而报错里只有一段乱码的 WSL 提示，看不出根因。先按候选清单找**真 Git Bash**。
+    """
     global _BASH_RT
     if _BASH_RT is not None:
         return _BASH_RT
     probe = "/c/Users" if os.name == "nt" else "/tmp"
-    b = shutil.which("bash")
-    if b:
-        rc, _, _ = run([b, "-c", "test -d %s" % probe], timeout=20)
+    candidates = [shutil.which("bash")]
+    if os.name == "nt":
+        candidates += [r"C:\Program Files\Git\bin\bash.exe",
+                       r"C:\Program Files\Git\usr\bin\bash.exe",
+                       r"C:\Program Files (x86)\Git\bin\bash.exe",
+                       r"C:\Program Files\Git\mingw64\bin\bash.exe"]
+    for b in [c for c in candidates if c]:
+        # System32\bash.exe 是 WSL 启动器，不是 MSYS：给它 /c/Users 它永远找不到。
+        if os.name == "nt" and b.lower().endswith(r"system32\bash.exe"):
+            continue
+        try:
+            rc, _, _ = run([b, "-c", "test -d %s" % probe], timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            continue
         if rc == 0:
             _BASH_RT = ("msys", b)
             return _BASH_RT
@@ -156,7 +174,7 @@ def bash_runtime() -> Tuple[str, str]:
         if rc == 0:
             _BASH_RT = ("wsl", WSL)
             return _BASH_RT
-    _BASH_RT = ("msys", b or "bash")
+    _BASH_RT = ("msys", shutil.which("bash") or "bash")
     return _BASH_RT
 
 

@@ -29,6 +29,42 @@ def q(x):
 # v1.4.6：解释器路径同样必须引用（原先裸露 sys.executable，含空格时被拆成两段）。
 PY = q(sys.executable)
 
+
+def ensure_bash_on_path():
+    """【中】Windows 上保证 `bash` 指向真 Git Bash，而不是 C:\\Windows\\System32 的 WSL 启动器。
+
+    2026-12-25 实测缺陷：从 PowerShell（没有 Git\\bin 在 PATH 上）跑本套件时，
+    `bash scripts/doctor.sh` 命中 System32\\bash.exe —— WSL 未装发行版，子进程直接
+    FileNotFoundError/乱码提示，于是 DOC-001、HEAL-001..010 一片 FAIL，
+    而真正的结论（技能本体是好的）被这层环境噪声盖住。
+    判据：先用探针 `bash -c 'test -d /c/Users'` 验明正身，验不过就换候选路径；
+    找到后把它的目录前置到 PATH，后续所有 `bash ...` 调用自动走对的那个。
+    """
+    if os.name != "nt":
+        return None
+    probe = "/c/Users"
+    cands = [shutil.which("bash"),
+             r"C:\Program Files\Git\bin\bash.exe",
+             r"C:\Program Files\Git\usr\bin\bash.exe",
+             r"C:\Program Files (x86)\Git\bin\bash.exe"]
+    for b in [c for c in cands if c]:
+        if b.lower().endswith(r"system32\bash.exe"):
+            continue
+        try:
+            p = subprocess.run([b, "-c", "test -d %s" % probe],
+                               capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if p.returncode == 0:
+            os.environ["PATH"] = str(Path(b).parent) + os.pathsep + os.environ.get("PATH", "")
+            os.environ["CSIV_BASH"] = b
+            return b
+    return None
+
+
+BASH = ensure_bash_on_path()
+
+
 RESULTS = []
 
 def run(cmd, cwd=None, timeout=60, env=None):
@@ -3122,6 +3158,25 @@ def test_auto_close():
         actual='len=%d tail=%s' % (len(stored or ''), (stored or '')[-20:]))
 
 
+def test_bash_runtime():
+    """ENV-001..002：`bash` 必须指向真 Git Bash，PATH 上的 WSL 启动器不得顶替。
+
+    Windows 上 `C:\\Windows\\System32\\bash.exe` 在 PATH 里时，任何 `bash xx.sh`
+    都会被它接走：未装发行版时只打印一串中文提示并不执行脚本，于是整套 .sh 用例
+    集体假红——环境噪声冒充缺陷，比缺陷本身更难查（实测 2026-12-25）。
+    """
+    rc = run('bash -c "test -d /c/Users && echo msys-ok"')
+    rec('ENV-001', '环境', 'bash 探针落到真 Git Bash（/c/Users 可见）',
+        rc['exit_code'] == 0 and 'msys-ok' in rc['stdout'],
+        rc, expected='exit 0 且输出 msys-ok',
+        actual='exit=%s out=%s err=%s' % (rc['exit_code'], rc['stdout'][:60], rc['stderr'][:80]))
+    ok = (BASH is None) if os.name != 'nt' else bool(BASH and 'Git' in BASH)
+    rec('ENV-002', '环境', 'PATH 上的 bash 若为 WSL 启动器，自动前置 Git Bash 目录',
+        ok, {'bash': BASH, 'path_head': os.environ.get('PATH', '')[:120]},
+        expected='BASH 含 Git，或非 Windows 时无需处理',
+        actual='BASH=%s' % BASH)
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -3164,6 +3219,7 @@ def main():
     test_import_shadow()
     test_field_semantics()
     test_auto_close()
+    test_bash_runtime()
     test_line_endings()
     test_retro_close()
     test_exit_contract()
