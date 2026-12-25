@@ -117,7 +117,9 @@ def main():
         print(msg, file=sys.stderr)
     if a.dry_run:
         return 0
-    jl.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
+    # newline="\n"：Windows 上 write_text 默认按 os.linesep 翻译，会把整本台账从 LF 改成 CRLF，
+    # 于是「关一条问题」的 diff 变成「全文件重写」（S112 实测 158 行全部变更）。
+    jl.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8", newline="\n")
     return 0 if freshly else 3
 
 

@@ -127,7 +127,7 @@ def main():
         "blocking": counts["blocker"] > 0 or counts["major"] > 0,
         "issues": uniq,
     }
-    (csiv / "issues.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    (csiv / "issues.json").write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
 
     lines = ["# 事后复盘报告 · " + rep["task_id"], "",
              f"- 时间: {rep['finished_at']}  档位: {a.level or '-'}  未关问题: {len(open_items)}（已关闭 {len(closed_items)}，台账共 {len(uniq)}）",
@@ -169,8 +169,8 @@ def main():
             arch = csiv / f"复盘报告-{safe}-{n}.md"
             n += 1
         if not arch.exists():
-            arch.write_text(old, encoding="utf-8")
-    (csiv / "复盘报告.md").write_text("\n".join(lines), encoding="utf-8")
+            arch.write_text(old, encoding="utf-8", newline="\n")
+    (csiv / "复盘报告.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
     # 更新状态文件
     st = csiv / "state.json"
@@ -179,7 +179,7 @@ def main():
             d = json.loads(st.read_text(encoding="utf-8"))
             d["retrospective"] = {"status": "done" if not rep["blocking"] else "blocked",
                                   "issues_path": ".csiv/issues.json", "counts": counts}
-            st.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
+            st.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
         except Exception:
             pass
     print(json.dumps({"issues": len(open_items), "counts": counts, "closed": len(closed_items),

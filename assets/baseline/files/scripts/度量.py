@@ -283,6 +283,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--report", action="store_true", help="生成/打印度量周报")
     ap.add_argument("--risk", default="b2b", choices=sorted(THRESHOLDS), help="风险档位，决定阈值表")
     ap.add_argument("--week", help="统计周（ISO，如 2026-W52）")
+    ap.add_argument("--intervention", action="append", default=[],
+                    help="本周做的阈值/规则/用例变更及依据，可重复；不写就永远到不了 M5")
     args = ap.parse_args(argv)
 
     project = Path(args.project).resolve()
@@ -337,6 +339,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         entry = {"at": result["measured_at"], "week": args.week, "risk": args.risk,
                  "H": m["H"], "band": m["band"]}
         entry.update({k: m["values"].get(k) for k in W})
+        if args.intervention:
+            # 不记录干预，`成熟度.py` 的自适应证据永远是 0，M5 结构上不可达——
+            # 「改变了什么、凭什么」必须是数据的一部分，不是复盘里的口头补充。
+            entry["interventions"] = "；".join(args.intervention)
         result["written"] = str(write_metrics(project, entry))
 
     print(json.dumps(result, ensure_ascii=False))

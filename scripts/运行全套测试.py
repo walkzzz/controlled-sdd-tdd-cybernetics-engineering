@@ -1876,6 +1876,78 @@ def test_patrol():
         expected='exit 3 / 不可测 / H 为 — 而非 0', actual=str(r['exit_code']))
 
 
+def test_loop_dynamics():
+    """MET-009 + PAT-004/005：三处「结构上到不了」的缺口——M5 证据、双环倒置、门禁虚设。
+
+    MET-009 尤其关键：`度量.py` 原先不记录干预，`成熟度.py` 的 adaptiveEvidence 永远为 0，
+    于是 M5 在任何项目上都不可达。这是「理论写了、代码走不到」的典型，必须用用例钉住走通路。
+    """
+    me = _load_script('度量.py')
+    mo = _load_script('成熟度.py')
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'docs').mkdir(parents=True)
+        (p / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "block", "gate_hits": {"blocked": 2}})
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "status": "closed", "resolution": "补 3 条回归用例"}]})
+        obs = p / 'obs.json'
+        obs.write_text(json.dumps({"p": 0.97, "c": 0.88, "d": 3.0, "e": 0.05,
+                                   "tau": 8, "tfb": 9, "f": 0.01}), encoding='utf-8', newline='\n')
+        a1 = run(f'{PY} {q(SKILL/"scripts"/"度量.py")} {q(p)} --input {q(obs)} --write '
+                 f'--week 2026-W50 --intervention "cΔ 阈值 75→80，依据控制律②"')
+        lvl1 = mo.assess(p)['level']
+        a2 = run(f'{PY} {q(SKILL/"scripts"/"度量.py")} {q(p)} --input {q(obs)} --write '
+                 f'--week 2026-W51 --intervention "f 阈值 0.02→0.01，依据定律 5"')
+        a3 = mo.assess(p)
+        doc = me.load_history(p)
+    ivs = [h.get("interventions") for h in doc["history"]]
+    rec('MET-009', '度量', '度量记录干预 -> 成熟度拿到自适应证据（M4 升 M5，否则结构性不可达）',
+        a1['exit_code'] == 0 and a2['exit_code'] == 0 and len([x for x in ivs if x]) == 2
+        and lvl1 == 'M4' and a3['level'] == 'M5' and a3['adaptiveEvidence'] is True,
+        {'exit': [a1['exit_code'], a2['exit_code']], 'interventions': ivs,
+         'level_first': lvl1, 'level_after': a3['level'], 'adaptive': a3['adaptiveEvidence']},
+        expected='两次带依据的干预 -> M5 / adaptiveEvidence=True',
+        actual=f"{lvl1}->{a3['level']}")
+
+    pt = SKILL / 'scripts' / '巡检.py'
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-10-01T00:00:00Z", "H": 0.20, "band": "healthy", "tfb": 600},
+            {"at": "2026-11-15T00:00:00Z", "H": 0.19, "band": "healthy", "tfb": 600}]})
+        slow = run(f'{PY} {q(pt)} {q(p)} --print')
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-24T00:00:00Z", "H": 0.20, "band": "healthy", "tfb": 2000},
+            {"at": "2026-12-25T00:00:00Z", "H": 0.19, "band": "healthy", "tfb": 2000}]})
+        inv = run(f'{PY} {q(pt)} {q(p)} --print')
+    rec('PAT-004', '巡检', '双环两向都可判：度量间隔 45 天报「外环过慢」；tfb 1.4 天 ≥ 外环 1 天报「双环倒置」',
+        slow['exit_code'] == 3 and '外环节奏过慢' in slow['stdout']
+        and '稳定条件 T_in ≪ T_out：不成立' in slow['stdout']
+        and inv['exit_code'] == 3 and '双环倒置' in inv['stdout']
+        and '外环节奏过慢' not in inv['stdout'],
+        {'slow_exit': slow['exit_code'], 'inv_exit': inv['exit_code'],
+         'slow_seg': slow['stdout'][slow['stdout'].find('双环节奏'):][:120],
+         'inv_seg': inv['stdout'][inv['stdout'].find('双环倒置'):][:120]},
+        expected='慢外环 -> 外环过慢；内环 ≥ 外环 -> 双环倒置',
+        actual=f"{slow['exit_code']}/{inv['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-18T00:00:00Z", "H": 0.20, "band": "healthy", "tfb": 8, "e": 0.12},
+            {"at": "2026-12-25T00:00:00Z", "H": 0.19, "band": "healthy", "tfb": 8, "e": 0.12}]})
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "block",
+                                         "gate_hits": {"blocked": 0, "alarmed": 0, "passed": 9}})
+        r = run(f'{PY} {q(pt)} {q(p)} --print')
+    rec('PAT-005', '巡检', 'block 态跑了两周零拦截 -> 判「门禁虚设嫌疑」（§8 失效模式③）',
+        r['exit_code'] == 3 and '门禁虚设嫌疑' in r['stdout'] and '失效模式③' in r['stdout'],
+        {'exit': r['exit_code'], 'seg': r['stdout'][r['stdout'].find('门禁虚设'):][:160]},
+        expected='exit 3 / 门禁虚设嫌疑', actual=str(r['exit_code']))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1899,6 +1971,7 @@ def main():
     test_metrics_gate()
     test_structure_and_wiring()
     test_patrol()
+    test_loop_dynamics()
     test_license_terms()
     test_line_endings()
     test_retro_close()

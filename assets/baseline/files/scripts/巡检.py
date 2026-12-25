@@ -45,6 +45,34 @@ def utcnow() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _parse_at(v: Any) -> Optional[float]:
+    """把 'YYYY-MM-DDTHH:MM:SSZ' 之类解析成秒；解析不了返回 None（不猜时间）。"""
+    if not isinstance(v, str) or len(v) < 10:
+        return None
+    import calendar
+    s = v.strip().replace("Z", "")
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return float(calendar.timegm(time.strptime(s[:len("2026-12-25T00:00:00")], fmt)))
+        except ValueError:
+            continue
+    return None
+
+
+def outer_cadence(doc: Dict[str, Any]) -> Dict[str, Any]:
+    """外环节奏：相邻两次度量的间隔（天）。理论 §4 要求 T_in ≪ T_out。"""
+    stamps = [t for t in (_parse_at(h.get("at")) for h in (doc.get("history") or [])) if t]
+    stamps.sort()
+    if len(stamps) < 2:
+        return {"days": None, "samples": len(stamps),
+                "note": "少于两次带时间戳的度量，外环节奏不可测"}
+    gaps = [(b - a) / 86400.0 for a, b in zip(stamps, stamps[1:])][-6:]
+    gaps.sort()
+    med = gaps[len(gaps) // 2]
+    return {"days": round(med, 2), "samples": len(stamps),
+            "note": "" if med <= 14 else "外环间隔 %.1f 天，超过两周：复盘已跟不上缺陷产生速度" % med}
+
+
 def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     mo, me = _load("成熟度.py"), _load("度量.py")
     mat = mo.assess(project)
@@ -97,6 +125,31 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                    % (loop["closed"], loop["asseted"], loop["rate"]),
                          "basis": "定律 7 闭环增值"})
 
+    cad = outer_cadence(doc)
+    if cad["days"] is not None:
+        if cad["days"] > 14:
+            findings.append({"item": "外环节奏过慢",
+                             "detail": "相邻度量间隔中位 %.1f 天 > 14 天，T_out 太长，复盘基于陈旧数据"
+                                       % cad["days"], "basis": "理论 §4.3 双环稳定条件"})
+        tfb_min = (latest or {}).get("tfb")
+        if isinstance(tfb_min, (int, float)) and cad["days"] > 0 and (tfb_min / 1440.0) >= cad["days"]:
+            findings.append({"item": "双环倒置",
+                             "detail": "内环 tfb=%.0f 分钟（%.2f 天）已不短于外环间隔 %.1f 天，"
+                                       "等于每次巡检拿到的都是过期反馈"
+                                       % (tfb_min, tfb_min / 1440.0, cad["days"]),
+                             "basis": "理论 §4.3：要求 T_in ≪ T_out"})
+
+    st = _load("成熟度.py")._read_json(project / ".csiv" / "state.json") or {}
+    hits = st.get("gate_hits") if isinstance(st, dict) else None
+    if (isinstance(st, dict) and str(st.get("gate_mode") or "").lower() == "block"
+            and isinstance(hits, dict) and int(hits.get("blocked") or 0) == 0
+            and len(hist) >= 2):
+        findings.append({"item": "门禁虚设嫌疑",
+                         "detail": "block 态已跑 %d 次度量但拦截数为 0：要么阈值宽到永不合格，"
+                                   "要么每次都在合入前就被人绕过了——两种都让门禁变成装饰"
+                                   % len(hist),
+                         "basis": "定律 4 / §8 失效模式③"})
+
     f_value = (latest or {}).get("f")
     five = [
         {"q": "本周缺陷是否都已沉淀为回归用例？",
@@ -124,10 +177,10 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
         verdict = "ok"
     return {"project": str(project), "at": utcnow(), "risk": risk, "verdict": verdict,
             "H": (latest or {}).get("H"), "band": (latest or {}).get("band"),
-            "samples": len(hist), "maturity": {"level": mat["level"], "gate_fit": mat["gate_fit"],
+            "tfb": (latest or {}).get("tfb"), "samples": len(hist), "maturity": {"level": mat["level"], "gate_fit": mat["gate_fit"],
                                                "gate_strength": mat["gate_strength"]},
             "gaps": mat.get("gaps") or [], "structure": structure, "loopValue": loop,
-            "fiveQuestions": five, "findings": findings,
+            "cadence": cad, "fiveQuestions": five, "findings": findings,
             "nextStep": mat.get("nextStep")}
 
 
@@ -159,6 +212,13 @@ def render(r: Dict[str, Any]) -> str:
           % (r["loopValue"]["closed"], r["loopValue"]["asseted"],
              "—" if r["loopValue"].get("rate") is None else "%.2f" % r["loopValue"]["rate"],
              r["loopValue"].get("note") or ""), "",
+          "## 双环节奏（§4.3）", "",
+          ("外环间隔：—（%s）" % r["cadence"]["note"] if r["cadence"].get("days") is None
+           else "外环间隔（中位）：%.1f 天；内环 tfb：%s；稳定条件 T_in ≪ T_out：%s"
+                % (r["cadence"]["days"],
+                   "—" if r.get("tfb") is None else "%.0f 分钟" % r["tfb"],
+                   "成立" if not any(f["item"] in ("外环节奏过慢", "双环倒置") for f in r["findings"])
+                   else "不成立")), "",
           "## 本周五问（附录 B.2）", ""]
     for q in r["fiveQuestions"]:
         L.append("- %s %s（%s）" % (q["q"], q["a"], "自动" if q["auto"] else "需人工"))

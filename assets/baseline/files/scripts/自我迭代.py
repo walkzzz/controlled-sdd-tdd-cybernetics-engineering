@@ -76,7 +76,7 @@ def apply_proposal(skill: Path, p: dict, log):
         # （2026-12-24 实测：SKILL.md 末尾已堆积两条内容完全相同的追加行）
         if _already(old, p["action"]):
             return "skip"
-        f.write_text(old + "\n" + f"- [{utc()}] {p['action']}" + "\n", encoding="utf-8")
+        f.write_text(old + "\n" + f"- [{utc()}] {p['action']}" + "\n", encoding="utf-8", newline="\n")
         log.append(f"doc -> {f.name}")
         return "ok"
     if p["kind"] == "test":
@@ -84,7 +84,7 @@ def apply_proposal(skill: Path, p: dict, log):
         old = f.read_text(encoding="utf-8") if f.exists() else ""
         if p["action"] in old:
             return "skip"
-        f.write_text(old + "\n# TODO(自迭代): " + p["action"] + "\n", encoding="utf-8")
+        f.write_text(old + "\n# TODO(自迭代): " + p["action"] + "\n", encoding="utf-8", newline="\n")
         log.append(f"test-todo -> {f.name}")
         return "todo"
     return "skip"
@@ -132,7 +132,7 @@ def main():
             payload["why"] = ("台账里没有可转成提案的问题：项目级 minor 不沉淀（留给项目自身），"
                               "skill 级问题才会改 Skill 行为")
         print(json.dumps(payload, ensure_ascii=False, indent=2))
-        (csiv / "iterations.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        (csiv / "iterations.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
         return 0
 
     base_rc, base_p, base_f, _ = run_reg(skill)
@@ -152,7 +152,7 @@ def main():
                 p["reverted"] = True
     with open(csiv / "iterations.jsonl", "a", encoding="utf-8") as fh:
         fh.write(json.dumps(result, ensure_ascii=False) + "\n")
-    (csiv / "iterations.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    (csiv / "iterations.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
     print(json.dumps({"converged": result["converged"], "baseline": result["regression"]["baseline"],
                       "after": result["regression"]["after"]}, ensure_ascii=False))
     return 0 if result["converged"] else 1

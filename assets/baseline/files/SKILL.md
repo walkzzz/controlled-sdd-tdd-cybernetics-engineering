@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.8.0
+  version: 1.9.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.8.0
+version: 1.9.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -27,7 +27,8 @@ version: 1.8.0
 2. 判读 stdout 单行 JSON：
    - `status=upgraded`：远端存在更新版本且已自动安装；**重新读取新版本 `SKILL.md`**（流程可能已变化），再从 0.2 继续。
    - `status=published`：本地版本高于远端，已通过门禁并自动发布。
-   - `status=up-to-date`：本地与远端一致，继续 0.2。
+   - `status=up-to-date`：本地与远端版本一致，**且本机回执的内容指纹与当前目录一致**，继续 0.2。
+   - `status=up-to-date-unverified`：版本号相等但本机没有这一版的内容回执（或回执是旧格式）。**只能证明「这个号发过」，不能证明「发的是本地这份」**——不阻断流程，但不得据此宣称「已上线」；要确认请 `skillhub install --force` 到临时目录逐文件比对，或 `--force-publish` 重发。
    - `status=offline-continue-local`：远端不可达，记录该状态并继续 0.2，不因网络问题阻断任务。
    - `status=already-published-pending-review`：本版本已由本机发过且**内容指纹一致**（或回执为旧格式无法判定），审核索引刷新前不重发。
    - `status=same-version-different-content`：同一版本号在远端已被**另一份内容**占用（多见于多会话共用同一 Skill 目录、或另一条开发线抢先用掉版本号）。**不要重发**，先 `--auto-bump patch` 升版；平台对同版本重发会返回 `409 VERSION_EXISTS`。
@@ -222,7 +223,9 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 
 **新项目接线**：`python3 scripts/接线.py <项目根> --risk b2b`（默认 dry-run，只打印计划），加 `--apply` 才落 L1 准出判据、L2 空档案、L3 `gate_mode: alarm`。它不覆盖已有判据、不改人定过的 `gate_mode`；请求 `block` 但按请求强度算出的适配不是「有效」时拒绝（退出 4）。定律 4 判的是**请求强度下的适配**，不是当前适配——M1 没门禁时 `gate_fit` 本就是「有效」，但这不代表能一步跳到 block。
 
-**外环巡检**：`python3 scripts/巡检.py <项目根> --risk b2b [--layers 层级.json]` 一次汇总四层证据、成熟度与门禁适配、结构形状、闭环增值率，写成 `.csiv/周报.md`，并逐条回答附录 B.2 的五问（能自动答的标「自动」，答不了的写「需人工」，不编）。结论为 `ok / alert / insufficient-data`，后两者退出 3。理论 §4 的稳定条件是 \(T_{in} \ll T_{out}\)：内环有 RGR 和门禁盯着，外环若靠「想起来才看」，复盘就只能靠记忆、改口径也没依据。
+**外环巡检**：`python3 scripts/巡检.py <项目根> --risk b2b [--layers 层级.json]` 一次汇总四层证据、成熟度与门禁适配、结构形状、闭环增值率、双环节奏，写成 `.csiv/周报.md`，并逐条回答附录 B.2 的五问（能自动答的标「自动」，答不了的写「需人工」，不编）。结论为 `ok / alert / insufficient-data`，后两者退出 3。它会专门抓两种「装了但没用」的状态：**外环节奏过慢**（度量间隔中位 > 14 天）、**双环倒置**（tfb 已不短于外环间隔，巡检拿到的是过期反馈），以及**门禁虚设**（block 态跑了两周以上、`gate_hits.blocked` 仍为 0）。理论 §4 的稳定条件是 \(T_{in} \ll T_{out}\)：内环有 RGR 和门禁盯着，外环若靠「想起来才看」，复盘就只能靠记忆。
+
+**M5 的通路**：自适应证据来自 `.csiv/metrics.json` 里带 `interventions` 的记录，所以改阈值/规则时必须写进去——`python3 scripts/度量.py <项目根> --input 观测.json --write --intervention "cΔ 阈值 75→80，依据控制律②"`。不记干预，`成熟度.py` 看到的 `adaptiveEvidence` 永远是 false，M5 在结构上不可达。
 
 **阈值起点（理论附录 B.1，`度量.py --risk` 对应）**：内部工具 cΔ ≥ 60% / e ≤ 15% / tfb ≤ 15 min / f ≤ 5%；B2B SaaS ≥ 80% / ≤ 8% / ≤ 10 min / ≤ 2%；金融基础设施 ≥ 90% / ≤ 3% / ≤ 5 min / ≤ 1%。阈值是起点不是终点：连续两周 H 上升才允许小幅放宽，跌破预警线立即收紧，每次调整留档。
 

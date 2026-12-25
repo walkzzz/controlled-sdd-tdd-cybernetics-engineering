@@ -1183,7 +1183,23 @@ def main() -> int:
                     res.update(do_publish(skill_root, project_root, local, args.dry_run, args.skip_suite))
             else:
                 ok, _ = doctor_check(skill_root, project_root)
-                res.update(action="auto", status="up-to-date", doctor="pass" if ok else "fail")
+                # 版本号相等不等于内容相同（S109 记录、S112 修）：原先这里直接报 up-to-date，
+                # 唯一依据是「远端 latest_version == 本地 version」——版本号只说得出「发过这一号」，
+                # 说不出「发的是这一份」。没有回执时这个结论毫无证据，属于把未知当已知。
+                rcpt = None if args.force_publish else load_receipt()
+                if receipt_matches(rcpt, local, local_meta):
+                    fp_now, _, _ = content_fingerprint(skill_root)
+                    same = receipt_same_content(rcpt, fp_now)
+                    res.update(action="auto",
+                               status="same-version-different-content" if same is False else "up-to-date",
+                               version=ver_str(local), receipt=rcpt,
+                               content_matches_receipt=same, doctor="pass" if ok else "fail")
+                else:
+                    res.update(action="auto", status="up-to-date-unverified",
+                               version=ver_str(local), doctor="pass" if ok else "fail",
+                               note="版本号相等，但本机没有这一版的内容回执：只能说明「这个号发过」，"
+                                    "不能说明「发的是本地这份」。要确认请 skillhub install --force "
+                                    "到临时目录比对，或 --force-publish 重发")
     except Exception as exc:
         res.update(status="error", error=str(exc))
         print(json.dumps(res, ensure_ascii=False))
