@@ -522,6 +522,21 @@
         "COL-003",
         "COL-004"
       ]
+    },
+    {
+      "id": "QUAR",
+      "kind": "治理",
+      "title": "flaky 隔离区：带到期日、超期即红灯、占比上限 5%",
+      "impl": [
+        "scripts/隔离.py",
+        "scripts/巡检.py"
+      ],
+      "cases": [
+        "QUA-001",
+        "QUA-002",
+        "QUA-003",
+        "QUA-004"
+      ]
     }
   ]
 }

@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.23.0
+  version: 1.24.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.23.0
+version: 1.24.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -35,7 +35,7 @@ version: 1.23.0
    - `status=no-content-change`：本地内容与最近一次已发布版本逐字节相同，仅版本号落后；升版只会产生空转版本（远端 1.4.14 与 1.4.13 内容完全一致就是这种），故不发布。
    - `status=blocked|failed|verify-failed`：按输出处置，不得跳过。
 3. 手动/定制命令：`--mode check|upgrade|publish|auto|audit`、`--auto-bump patch|minor|major`（本地内容有更新但版本号未递增时自动升版再发布）、`--dry-run`、`--remote-version x.y.z`（离线模拟）、`--force-publish`（确证内容已变但仍要重发同版本时）。
-4. **发布链离线审计（`--mode audit`）**：不联网，只核本机回执能否当证据 —— AUD-1 本地版本未落后于回执、AUD-2 历史版本严格递增、AUD-3 `versionId` 互不相同、AUD-4 无相同内容指纹的多版本（空转版本）、AUD-5 `zipBytes ≤ contentBytes`、AUD-6 回执 `zipBytes` 与磁盘 zip 实际字节一致、AUD-7 理论覆盖（每条理论项都有 PASS 用例钉住）、**AUD-8 缺口登记可执行**（缺口清单存在、条目非空、每条写明补齐条件且不写「后续完善」这类空话、且归入三类状态之一）。`status=audit-pass` 退出 0，`audit-fail` 退出 1 并列出失败项。AUD-7 与 AUD-8 必须成对看：单独一句「39/39 覆盖」会被读成「理论全落地」，只有同时报出「另有 11 条已登记缺口」才是实话。平台只给 `latestVersion`、不给逐版本 versionId，跨端核对仍需 `skillhub install --force` 后逐文件比对；审计只解决「本机自证」这一半。
+4. **发布链离线审计（`--mode audit`）**：不联网，只核本机回执能否当证据 —— AUD-1 本地版本未落后于回执、AUD-2 历史版本严格递增、AUD-3 `versionId` 互不相同、AUD-4 无相同内容指纹的多版本（空转版本）、AUD-5 `zipBytes ≤ contentBytes`、AUD-6 回执 `zipBytes` 与磁盘 zip 实际字节一致、AUD-7 理论覆盖（每条理论项都有 PASS 用例钉住）、**AUD-8 缺口登记可执行**（缺口清单存在、条目非空、每条写明补齐条件且不写「后续完善」这类空话、且归入三类状态之一）。`status=audit-pass` 退出 0，`audit-fail` 退出 1 并列出失败项。AUD-7 与 AUD-8 必须成对看：单独一句「39/39 覆盖」会被读成「理论全落地」，只有同时报出「另有 10 条已登记缺口」才是实话。平台只给 `latestVersion`、不给逐版本 versionId，跨端核对仍需 `skillhub install --force` 后逐文件比对；审计只解决「本机自证」这一半。
 5. **审计是门禁的一部分，不是可选命令**：`do_publish` 在打包**前**自审，脏回执（回退/空转/字节不符）→ `blocked-audit-fail` 直接阻断，不产出 zip；发布**后**（回执已写入）再自审一次，失败 → `published-audit-fail` 退出 1，并在结果里明说「包已上传、回执不可信、后续不要采信本机回执」。包一旦上传无法回滚，能做的只有把状态标红，绝不允许静默变绿。
 6. 发布门禁链：doctor → 技能全套回归 → `heal.sh verify/snapshot/integrity` → `skillhub publish --dry-run` → 发布 → 远端版本复核；任一失败即停，绝不发布未过门禁的包。
 7. **发布归属**：回执 `~/.skillhub/csiv_publish_receipts.json` 除版本与 `versionId` 外，还记 `contentFingerprint`（打包内容指纹）、`fileCount`、`zipBytes`、`uploadedAt`、`uploadedFrom`（哪个目录发的）与最近 10 条 `history`。判断「远端那个版本号上是不是我这份内容」只认指纹，不认版本号，也不认回执文件时间戳。
@@ -168,7 +168,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 - 需要工件模板 → `references/templates.md`
 - 做自评或成熟度评估 → `references/maturity-and-evals.md`
 - **要公理、定律、阈值口径、H 公式与失控诊断 → `references/system-theory.md`（理论基线，脚本是它的执行器）**
-- **想知道「还有多少理论没落地」→ `references/缺口清单.md`（11 条已登记：本机不可测 / 未实现 / 待拍板，每条带补齐条件；`scripts/理论覆盖.py` 会统计条数并校验补齐条件不是空话）**
+- **想知道「还有多少理论没落地」→ `references/缺口清单.md`（10 条已登记：本机不可测 / 未实现 / 待拍板，每条带补齐条件；`scripts/理论覆盖.py` 会统计条数并校验补齐条件不是空话）**
 
 ## 九、理论内核（测试系统理论，随 Skill 分发）
 
@@ -234,6 +234,8 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 周报里还有一张**七定律体检表**（v1.22 起）：把 §5 七条定律各映射到一个当场能算的量——定律 1 用 tfb 折算 \(C \approx C_0 e^{0.12\Delta t}\)，定律 2 看 e2e 占比，定律 3 看 cΔ 与断言密度，定律 4 看 `gate_fit`，定律 5 看 f，定律 6 看 e，定律 7 看沉淀率。每条只允许四种结论：**成立 / 边界 / 不成立 / 不可测**。之所以要这张表而不是照抄七条口号：定律是「总是对」的命题，顺手给每条盖章「成立」等于把没测的东西记成健康。表末固定写一句「不可测不是成立」，缺数据的分支还会逐条说明缺什么。`--print` 时 CLI 摘要给出 `lawsBroken` / `lawsUnmeasured` 两个数组。
 
 **M5 的通路**：自适应证据来自 `.csiv/metrics.json` 里带 `interventions` 的记录，所以改阈值/规则时必须写进去——`python3 scripts/度量.py <项目根> --input 观测.json --write --intervention "cΔ 阈值 75→80，依据控制律②"`。不记干预，`成熟度.py` 看到的 `adaptiveEvidence` 永远是 false，M5 在结构上不可达。
+
+**flaky 隔离区（定律 5）**：`python3 scripts/隔离.py <项目根> --from .csiv/采集-flaky.json` 把采集出的 flaky 列成候选（**默认只读**，加 `--apply` 才写 `.csiv/quarantine.json`）；单条用 `--add "T::B" --days 14 --reason "偶发超时"`。三条硬规矩：**没有到期日不许进**（无期限隔离等于删除用例）、**空理由不许进**（无法复查）、**超期即红灯**（`--check` 退 3 并点名；给 `--total 用例总数` 时隔离率 >5% 一并告警——隔离面积过大等于把门禁关掉）。巡检会把超期写进「已识别的偏差」，五问④从「猜 f」变成答隔离事实。
 
 **flaky 率采集（定律 5）**：`python3 scripts/采集.py <项目根> --junit ".csiv/runs/run*.xml"` 解析同一提交的多份 junit 报告，逐用例比对，得出**用例级** f（真值）；`--cmd "<命令>" --repeat N` 只给**命令级**不一致率 `fCmd`，并让 `f` 留空。三条不许的规矩：**一直红的用例不算 flaky**（那是坏用例，进 `alwaysFail`，要修不要隔离）、**命令级下界不许当 f 填进 S(t)**、**只有一份报告时判不可测**（f 的定义要求至少两轮）。另一处踩过的坑：`--cmd` 里可执行路径带空格时，`shell=True` 会把它切断，三次运行全 exit 1、每次 0.03 秒，于是 `fCmd=0.0` 被读成「没有噪声」——所以脚本会自动补引号（`resolvedCmd` 可查），且全部轮次失败时判 `all-runs-failed` 退 3，绝不让一条没跑起来的命令变成绿灯。
 

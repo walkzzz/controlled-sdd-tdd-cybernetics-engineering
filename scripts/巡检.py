@@ -240,6 +240,14 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
     tweaks = sum(1 for h in (doc.get("history") or []) if isinstance(h, dict)
                  and str(h.get("interventions") or "").strip())
 
+    # 隔离区（定律 5 的标准动作）：只有「隔离」没有「到期复查」时，隔离区会变成垃圾场，
+    # 于是整套用例的红灯都不再可信。超期必须进偏差，不能只在文件里躺着。
+    quar: Optional[Dict[str, Any]] = None
+    try:
+        quar = _load("隔离.py").check(project)
+    except Exception:
+        quar = None
+
     structure: Dict[str, Any] = {"status": "unmeasured",
                                  "note": "没给 --layers 统计，形状无法判定（不猜）"}
     layers_source = None
@@ -312,6 +320,19 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                    % len(hist),
                          "basis": "定律 4 / §8 失效模式③"})
 
+    if quar and quar.get("expired"):
+        findings.append({"item": "隔离区超期",
+                         "detail": "%d 条已过到期日（%s）：复查后要么修好移出，要么重新给期限"
+                                   % (len(quar["expired"]),
+                                      "、".join(str(e["id"]) for e in quar["expired"][:5])),
+                         "basis": "定律 5 信噪比 / quarantine 限期"}
+                        )
+    if quar and quar.get("overShare"):
+        findings.append({"item": "隔离面积过大",
+                         "detail": "隔离 %d 条 / 用例 %d 条 = %.1f%% > 5%%：等于把门禁关掉"
+                                   % (quar["count"], quar.get("totalTests") or 0, quar["share"] * 100),
+                         "basis": "定律 5 / 附录 B.2 五问④"})
+
     f_value = (latest or {}).get("f")
     five = [
         {"q": "本周缺陷是否都已沉淀为回归用例？",
@@ -327,9 +348,13 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                            if structure.get("assertDensity") is not None else "—"))),
          "auto": structure.get("status") in ("ok", "structure-suspect")},
         {"q": "Flaky 隔离区是否超 5%？",
-         "a": ("不可测：无 f 数据" if f_value is None else
-               ("是（f=%.3f）" % f_value if f_value > th["f"] else "否（f=%.3f）" % f_value)),
-         "auto": f_value is not None},
+         "a": (("隔离 %d 条（超期 %d、临期 %d），占比 %s"
+                % (quar["count"], len(quar.get("expired") or []), len(quar.get("expiringSoon") or []),
+                   ("%.1f%%" % (quar["share"] * 100)) if quar.get("share") is not None else "未给用例总数"))
+               if quar and quar.get("count") else
+               ("不可测：无 f 数据" if f_value is None else
+                ("是（f=%.3f）" % f_value if f_value > th["f"] else "否（f=%.3f）" % f_value))),
+         "auto": bool(quar and quar.get("count")) or f_value is not None},
         {"q": "阈值/规范变更是否记录了依据？",
          "a": "%d 次带 interventions 的调整" % tweaks, "auto": True},
     ]
@@ -353,7 +378,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                          "gate_strength": mat["gate_strength"]},
             "gaps": mat.get("gaps") or [], "structure": structure, "loopValue": loop,
             "cadence": cad, "fiveQuestions": five, "findings": findings,
-            "laws": laws,
+            "laws": laws, "quarantine": quar,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
 
@@ -434,6 +459,21 @@ def render(r: Dict[str, Any]) -> str:
         for w in unk_laws:
             L.append("- 定律 %s %s 不可测：%s" % (w["no"], w["name"], w["detail"]))
 
+    L += ["", "## 隔离区（定律 5）", ""]
+    quar = r.get("quarantine")
+    if not quar or not quar.get("count"):
+        L.append("无隔离条目（`.csiv/quarantine.json` 不存在或为空）。flaky 治不过来时用 "
+                 "`scripts/隔离.py --add ... --days N --reason ...` 登记，带到期日才算「先别管它」。")
+    else:
+        L.append("隔离 %d 条；超期 %d、临期（%d 天内）%d%s。"
+                 % (quar["count"], len(quar.get("expired") or []), 3,
+                    len(quar.get("expiringSoon") or []),
+                    ("；占比 %.1f%%（用例 %d）" % (quar["share"] * 100, quar.get("totalTests") or 0))
+                    if quar.get("share") is not None else ""))
+        if quar.get("expired"):
+            L.append("")
+            L.append("超期条目：" + "、".join("%s（晚 %d 天）" % (e["id"], e["daysLate"])
+                                              for e in quar["expired"][:8]))
     L += ["", "## 闭环增值（定律 7）", "",
           "已关闭 %d 条，沉淀 %d 条，率 = %s。%s"
           % (r["loopValue"]["closed"], r["loopValue"]["asseted"],

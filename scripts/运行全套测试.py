@@ -2725,6 +2725,69 @@ def test_flaky_collect():
         expected='exit 2 / insufficient-data', actual=str(r['exit_code']))
 
 
+def test_quarantine():
+    """QUA-001..004：隔离区必须带到期日，超期要进偏差，占比超 5% 要被指出来。
+
+    「先别管它」是定律 5 允许的动作，但它只在**有到期复查**时成立。没有到期日、
+    或到期了没人看，隔离区就变成删除用例的委婉说法——红灯全被挂起，绿灯自然好看。
+    所以这里钉四件事：默认只读、无期限拒绝、超期退 3 且点名、巡检把它算进偏差。
+    """
+    qw = _load_script('隔离.py')
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        (p / '.csiv' / '采集-flaky.json').write_text(
+            json.dumps({"flaky": ["T::B", "T::C"]}, ensure_ascii=False), encoding='utf-8', newline='\n')
+        qz = SKILL / 'scripts' / '隔离.py'
+        r = run(f'{PY} {q(qz)} {q(p)} --from .csiv/采集-flaky.json')
+        o = json.loads(r['stdout'])
+        wrote = (p / '.csiv' / 'quarantine.json').exists()
+    rec('QUA-001', '隔离', '--from 默认只读：列出候选但一个字节都不写盘',
+        r['exit_code'] == 0 and o.get('candidates') == ['T::B', 'T::C']
+        and o.get('applied') is False and not wrote,
+        {'candidates': o.get('candidates'), 'applied': o.get('applied'), 'wrote': wrote},
+        expected='候选 2 条 / applied=false / 未写盘', actual=str(wrote))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = run(f'{PY} {q(SKILL/"scripts"/"隔离.py")} {q(p)} --add "T::B" --reason "偶发超时"')
+        o = json.loads(r['stdout'])
+        wrote = (p / '.csiv' / 'quarantine.json').exists()
+    rec('QUA-002', '隔离', '没有到期日就拒绝：无期限隔离等于删除用例',
+        r['exit_code'] == 2 and '到期日' in (o.get('reason') or '') and not wrote,
+        {'exit': r['exit_code'], 'reason': o.get('reason'), 'wrote': wrote},
+        expected='exit 2 / 未写盘', actual=str(r['exit_code']))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'quarantine.json', {"schema": 1, "items": [
+            {"id": "OLD-1", "until": "2026-12-01", "reason": "偶发", "addedAt": "2026-11-01T00:00:00Z"},
+            {"id": "OK-1", "until": "2099-01-01", "reason": "偶发", "addedAt": "2026-12-01T00:00:00Z"}]})
+        r = run(f'{PY} {q(SKILL/"scripts"/"隔离.py")} {q(p)} --check --total 10')
+        o = json.loads(r['stdout'])
+    rec('QUA-003', '隔离', '超期退 3 并点名；占比 >5% 同时报出（隔离面积过大=关掉门禁）',
+        r['exit_code'] == 3 and [e['id'] for e in o.get('expired') or []] == ['OLD-1']
+        and o.get('overShare') is True and o.get('share') == 0.2,
+        {'expired': o.get('expired'), 'share': o.get('share'), 'over': o.get('overShare')},
+        expected='exit 3 / OLD-1 超期 / share 0.2 超阈', actual=str(r['exit_code']))
+
+    # 巡检必须把它算进偏差，否则隔离区超期只存在于一个没人读的 JSON 里。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _m4_project(p, H=0.22, mode='alarm')
+        _wj(p / '.csiv' / 'quarantine.json', {"schema": 1, "items": [
+            {"id": "OLD-9", "until": "2026-12-01", "reason": "偶发", "addedAt": "2026-11-01T00:00:00Z"}]})
+        r = run(f'{PY} {q(SKILL/"scripts"/"巡检.py")} {q(p)} --risk internal --print')
+    rec('QUA-004', '隔离', '巡检把隔离区超期写进偏差，五问④改为答隔离事实',
+        r['exit_code'] == 3 and '隔离区超期' in r['stdout'] and 'OLD-9' in r['stdout']
+        and '隔离 1 条' in r['stdout'],
+        {'exit': r['exit_code'], 'hasExpired': '隔离区超期' in r['stdout']},
+        expected='exit 3 / 偏差含隔离区超期并点名', actual=str(r['exit_code']))
+
+
 def test_import_shadow():
     """IDE-002：函数内重复导入一个模块级已导入的名字，会在该函数里「遮蔽」它。
 
@@ -2802,6 +2865,7 @@ def main():
     test_close_bridge()
     test_license_terms()
     test_flaky_collect()
+    test_quarantine()
     test_import_shadow()
     test_line_endings()
     test_retro_close()
