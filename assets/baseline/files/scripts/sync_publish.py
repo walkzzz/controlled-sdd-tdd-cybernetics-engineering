@@ -34,6 +34,9 @@ RECEIPT_FILE = Path(os.environ.get("CSIV_RECEIPT_FILE")
                     or (Path.home() / ".skillhub" / "csiv_publish_receipts.json"))
 SKILLHUB = shutil.which("skillhub") or str(Path.home() / ".local" / "bin" / "skillhub")
 WSL = shutil.which("wsl")
+# 失败证据落在 ~/.skillhub 而不是技能目录：多个会话共用同一技能目录，只有这里才是「同一份历史」。
+FAILURE_LOG = Path(os.environ.get("CSIV_FAILURE_LOG")
+                   or (Path.home() / ".skillhub" / "csiv_publish_failures.jsonl"))
 
 
 def cli(args: List[str]) -> List[str]:
@@ -608,6 +611,57 @@ def stage_and_pack(skill_root: Path, out_zip: Path) -> Tuple[bool, Dict[str, Any
                       "contentBytes": total, "zipBytes": out_zip.stat().st_size}
 
 
+def failure_signature(kind: str, code: str, text: str) -> str:
+    """【中】把一次失败压成可比对的签名：同类同码 + 首行去掉数字与路径。
+
+    目的是让「同一个坑掉第二次」变成可观测事实。数字与时间戳必须抹掉，
+    否则每次都是新签名，永远攒不出重复计数。
+    """
+    first = (text or "").strip().splitlines()[0] if (text or "").strip() else ""
+    first = re.sub(r"[A-Za-z]:\\[^\s\"']+", "<path>", first)
+    first = re.sub(r"\d+", "N", first)
+    return ("%s|%s|%s" % (kind or "?", code or "-", first[:120])).strip()
+
+
+def record_publish_failure(res: Dict[str, Any], limit: int = 2) -> Dict[str, Any]:
+    """【中】把失败签名落盘；同一签名累计到 limit 次就建议固化成规则。
+
+    动机：分类表 `_DETERMINISTIC_HINTS` 是我手写的，只覆盖「我已经踩过的坑」。
+    没有证据沉淀，新坑第二次出现时仍然靠人眼读 detail —— 而归类的价值恰恰在于「第二次不用再想」。
+    """
+    sig = failure_signature(res.get("failure_kind", ""), str(res.get("failure_code") or ""),
+                            str(res.get("detail") or ""))
+    entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+             "version": res.get("version"), "status": res.get("status"),
+             "kind": res.get("failure_kind"), "code": res.get("failure_code"),
+             "signature": sig}
+    seen = 0
+    try:
+        FAILURE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        if FAILURE_LOG.exists():
+            for ln in FAILURE_LOG.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    if json.loads(ln).get("signature") == sig:
+                        seen += 1
+                except ValueError:
+                    continue
+        with FAILURE_LOG.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        res["failure_evidence"] = "记录失败证据时出错：%s" % exc
+        return res
+    seen += 1
+    res["failure_signature"] = sig
+    res["failure_seen"] = seen
+    if seen >= limit and res.get("failure_kind") in ("unknown", "deterministic"):
+        res["recurring_failure"] = {
+            "signature": sig, "count": seen,
+            "suggest": "同一失败已出现 %d 次：把它固化成 classify_publish_failure 的规则"
+                       "（确定性 → 加进 _DETERMINISTIC_HINTS 并写 hint；可重试 → 加进重试特征），"
+                       "不要每次靠人读 detail" % seen}
+    return res
+
+
 def reconcile_version_exists(res: Dict[str, Any], v_s: str, fp: str) -> Dict[str, Any]:
     """【中】撞 409 时先分「这就是我发的」与「号被别人占了」，再决定要不要升版。
 
@@ -752,6 +806,9 @@ def do_publish(skill_root: Path, project_root: Path, version: Tuple[int, int, in
         if res.get("status") == "failed":
             # 没走到「假失败」情形，也要先把 409 分成「我发的」与「号被占了」，再谈升版。
             res = reconcile_version_exists(res, v_s, fp)
+        res["version"] = v_s
+        if res.get("status") == "failed":
+            res = record_publish_failure(res)
         return res
     published = None
     for line in out.splitlines():

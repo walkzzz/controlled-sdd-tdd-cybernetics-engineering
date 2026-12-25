@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.35
+  version: 1.4.36
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.35
+version: 1.4.36
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -48,6 +48,7 @@ version: 1.4.35
    - `status=same-version-different-content`（撞 409 且回执同号异指纹）：号被别的内容占了，先确认哪边是现行版本再升版，不要覆盖重发。
    - 索引非单调（2026-12-25 实测：1.4.33 发布成功后索引一度回落到 1.4.27）：`remote_index` 只作参考，**「发过没有」以回执为准**，不要因索引落后而重发同号。
    - 代价记录（2026-12-25）：`400 不允许的文件类型: LICENSE` 当时落在与网络失败同一个 `status: failed` 上，我按网络问题重试了一次，白等一轮；把两类混在一起，等于让「改了才能过」和「再等一下就好」共用同一个处置动作。
+   - **失败证据沉淀**：每次真失败把签名（类别 + 码 + 首行去数字/路径）追加到 `~/.skillhub/csiv_publish_failures.jsonl`（`CSIV_FAILURE_LOG` 可覆盖），结果里带 `failure_signature` / `failure_seen`；同一签名累计 ≥2 次时给 `recurring_failure.suggest` —— 要求把它固化成 `classify_publish_failure` 的规则，而不是每次靠人读 `detail`。落盘放在 `~/.skillhub` 而非技能目录，因为多会话共用同一技能目录，只有那里才是同一份历史。
 
 ### 0.2 doctor（加载即自检，硬门）
 

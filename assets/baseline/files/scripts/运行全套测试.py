@@ -1442,6 +1442,43 @@ def test_doc_numbering():
         actual=f'检查 {checked} 项，真实异常 {len(bad)}；反向验证 {len(bad_synth)}/{len(bad_gap)}')
 
 
+def test_failure_evidence():
+    """PUB-007：失败签名要落盘，第二次撞同一坑时必须自己喊「把这条固化成规则」。
+
+    分类表是手写的，只覆盖已踩过的坑；没有证据沉淀，新坑第二次出现仍靠人眼读 detail，
+    归类的价值（第二次不用再想）就没了。这里用临时日志验证：签名抹掉数字差异、
+    两次同签名触发 recurring_failure，且**不污染**用户真实证据文件。
+    """
+    spec = importlib.util.spec_from_file_location("csiv_sp_ev", SKILL / 'scripts/sync_publish.py')
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+    real_log = sp.FAILURE_LOG
+    real_bytes = real_log.read_bytes() if real_log.exists() else None
+    tmp = Path(tempfile.mkdtemp(prefix='csiv_fail_')) / 'failures.jsonl'
+    try:
+        sp.FAILURE_LOG = tmp
+        sig_a = sp.failure_signature('unknown', '', 'Error: weird 123 at C:\\x\\y.py')
+        sig_b = sp.failure_signature('unknown', '', 'Error: weird 987 at C:\\a\\b.py')
+        r1 = sp.record_publish_failure({'version': '9.9.1', 'status': 'failed',
+                                        'failure_kind': 'unknown', 'failure_code': '',
+                                        'detail': 'Error: weird 123 at C:\\x\\y.py'})
+        r2 = sp.record_publish_failure({'version': '9.9.2', 'status': 'failed',
+                                        'failure_kind': 'unknown', 'failure_code': '',
+                                        'detail': 'Error: weird 987 at C:\\a\\b.py'})
+        lines = len(tmp.read_text(encoding='utf-8').splitlines())
+    finally:
+        sp.FAILURE_LOG = real_log
+    untouched = (real_log.read_bytes() if real_log.exists() else None) == real_bytes
+    rec('PUB-007', '发布', '失败签名落盘 + 同签名二次出现即提示固化规则',
+        sig_a == sig_b and r1.get('failure_seen') == 1 and 'recurring_failure' not in r1
+        and r2.get('failure_seen') == 2 and '固化成' in (r2.get('recurring_failure') or {}).get('suggest', '')
+        and lines == 2 and untouched,
+        {'sig_normalized': sig_a, 'seen_1': r1.get('failure_seen'), 'seen_2': r2.get('failure_seen'),
+         'lines': lines, 'real_log_untouched': untouched},
+        expected='数字/路径被抹成同一签名；第 2 次给 recurring_failure；真实日志字节不变',
+        actual=f"same_sig={sig_a == sig_b} seen={r1.get('failure_seen')}/{r2.get('failure_seen')} lines={lines}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1458,6 +1495,7 @@ def main():
     test_publish_false_failure()
     test_version_exists_triage()
     test_doc_numbering()
+    test_failure_evidence()
     test_license_terms()
     test_line_endings()
     test_retro_close()

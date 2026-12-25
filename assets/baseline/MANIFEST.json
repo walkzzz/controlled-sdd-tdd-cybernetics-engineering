@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-25T05:52:12Z",
+  "generated": "2026-12-25T05:54:57Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -26,15 +26,15 @@
     "scripts/heal.sh": "fd260d5426c427ccc1278e4e11490797dd43c977a5bdbda24c69e4e5e37a090f",
     "scripts/preflight.sh": "22b58a3d69896ae0f492337e3dd06a0457d21987f40684dcbd97929de326ce3d",
     "scripts/run_regression.py": "7398ba6d5548e250479307806c93166ccc5332c80ba92884db0409b9beb152ea",
-    "scripts/sync_publish.py": "849f829857cd09b1ae8b8b73d6983878fed2f8cc0a8cc643a8db8c18e946f6b7",
+    "scripts/sync_publish.py": "6e1e03f5854386260805cea96d7f60ae63d229bed09bfa5f4016dded88c0608a",
     "scripts/事后复盘.py": "e0094d927e906edb1ba070b3dce0922c1fd1172854bbda080d08df6cf79fdbc4",
     "scripts/关闭问题.py": "c703c0c0c0ceb5b326090b9bad7c0664aecc35d0d89184b152915b649525921b",
     "scripts/换行归一.py": "b634f56e2ee4f2bfc5bf6a33ae9675428abd4dcc6ee2a1ad338bf2ca0240b15c",
     "scripts/自愈.py": "5dfae084b0ac3327323e3331b251f72f6ea19c3f7d86d71f97add4f1382e48a6",
     "scripts/自我迭代.py": "57b4133c872af34cddfa2981c59338c343c75d8b4b11ab1b22e5de19aac17a82",
     "scripts/记录问题.py": "c25de8f072c735a2aa9cfebd4555f6d13cf5fbc1fd7d05ed39d096a0712e3b76",
-    "scripts/运行全套测试.py": "34ef9992cf6ff17f0bc7ddc8fd2db72a03f082dc70b5ed7e173664657f5c23eb",
-    "SKILL.md": "531a7db0baacd8cb833ce76d85f2006a3b4b74bbba6d7bceca0f551717c50d13",
-    "变更记录.md": "924e483b6720a510c59ac0332d5a30d3ebefd949ec9c6567348a9a167b2ffa97"
+    "scripts/运行全套测试.py": "b60327fc69200af3f8b1de1e8a7fad765fe987745e1f5ea6d3fcf575ccea4f1f",
+    "SKILL.md": "fa6b6158a9047e8a6068229f349e4cedb63eb4596236ce0c6777ea12b9daa3a1",
+    "变更记录.md": "330ef501b965cc7100bbc2a8379095e136f6c72002e0fb208086a6feecec4ebe"
   }
 }
