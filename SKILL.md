@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.27.0
+  version: 1.28.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.27.0
+version: 1.28.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -248,6 +248,8 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 **逃逸率 e 的采集口径**：`e = 上线后发现 ÷ 已标注发现阶段`。记录问题时用 `CSIV_FOUND_AT=post-release`（或 `pre-release`）写 `found_phase`；**不设就不填**，旧版的默认值是 `pre-release`，等于每条都被替用户记成「上线前发现」，`e` 从此恒为 0——一个从不报警的指标。`python3 scripts/度量.py <项目根> --input 观测.json --derive-e` 会读 `found_phase`，兼容 v1.25 及更早在 `found_at` 里放阶段标签的旧行；`found_at` 里是**时间戳**的行判 `misplaced`：时间是发现时刻，不是发现阶段，既不当 post 也不当 pre。可判条目覆盖率 < 80% 时只给参考值 `ePartial` 并让 `e=null`（那是抽样噪声，不是观测值），**不许拿台账的 `stage` 顶替**（`INIT/VERIFY/RELEASE/RETRO` 是流程阶段）。
 
 
+**反馈延迟 tfb 的采集口径（定律 1）**：`tfb` 只认「**提交时刻 → 第一次结论性反馈**」，取中位数。三种入口：`--tfb-log ".csiv/ci_runs.jsonl"`（任意 CI 导出的通用记录）、`--github-runs runs.json`（GitHub Actions `workflow_runs` 响应转储，离线可跑）、`--github-tfb --repo owner/name [--workflow ci.yml] [--limit 20]`（实时，token 取 `$GITHUB_TOKEN`）。`python3 scripts/度量.py <项目根> --input 观测.json --derive-tfb` 读它的产物 `.csiv/采集-tfb.json` 入 S(t)。四条硬口径：**未完成 / 取消跳过 / 无提交时刻 / 反馈早于提交** 四类各自报数（`pending`/`noFeedback`/`noCommitTime`/`skew`）且**都不进样本**；没有可用样本判 `insufficient-data`、`tfb=null`（0 分钟反馈是最危险的假绿）；样本 < 3 判 `small-sample`，数值只作趋势、**不进 H**；`--tfb-log` 一条都匹配不到时报错，不许静默成「项目没有 CI 记录」。还有一条实测教训（2026-12-25，本技能自己的仓库）：20 次运行里 12 次 failure，`tfb` 只有 0.88 min——失败比成功结束得早，于是**越红越好看**。所以延迟达标必须与成功率一起报，成功率 < 90% 时输出 `qualityCaveat`/`caveat`：「先修红，再谈延迟」。
+
 **变更覆盖率 cΔ 的采集口径**：`cΔ` 只认「覆盖的变更语句 ÷ 变更语句」。先出覆盖率报告（Python：`coverage json -o .csiv/coverage.json`；MoonBit：`moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml`；Java/JS 的 cobertura 报告直接可用），再 `python3 scripts/度量.py <项目根> --input 观测.json --derive-c`：脚本自己跑 `git diff -U0`（或用 `--diff` 指定 diff、`--diff-base main..HEAD` 指定区间），只取新增行 ∩ 报告里的语句行。报告里没有的变更文件计入 `unmeasuredLines`，**不当未覆盖**；变更行全是注释时空行/注释不进语句集，分母为 0 就报「无可判定变更语句」，**不许算成 1.0**。Windows 上报告写反斜杠、git 写斜杠，脚本会归一路径（不归一就会出现「一条都对不上」的假阴性）。
 
 **缺陷密度 d 与 MTTR τ 的采集口径**：`d` 只认「台账缺陷数 ÷ 源码千行」——`python3 scripts/度量.py <项目根> --input 观测.json --derive-d [--window-days 30] [--min-severity major]`，分母来自 `git ls-files` 的实际行数、默认排除测试文件（另报 `allLines` 供对照），窗口短于 7 天照实数返回但标 `comparable=false`（口径不可比，不是数据缺失）。`τ` 只认「`at` → `closed_at`」，`--derive-tau` 在没有关闭时间时直接报不可测并给补法，**不许拿「大概两三天」或均值顶替**。两者都要能说清分子分母，否则又是可以随便调的数字。
@@ -275,6 +277,7 @@ $b  = "C:\Program Files\Git\bin\bash.exe"
 - `scripts/运行全套测试.py` 自 v1.4.0 起对所有插值路径做 `shlex.quote`，含空格的安装路径不再产生假失败；历史版本（≤1.3.0）在 `...\Doubao\User Data\...` 一类路径下约有 22 条误报，判定应以直接调用 `doctor.sh` / `gate.sh` 的退出码为准。
 - 自愈基线是随 Skill 一起分发的纯数据（`assets/baseline/files/`），**跨平台可用**：Windows / Git Bash 下同样能 `doctor.sh <项目根> --heal` 恢复缺失或损坏的脚本，不需要重装 Skill。仅当 `heal.sh` 明确报「基线里没有 / 副本缺失」时才重装。
 - `heal.sh` 自带解释器探测（`python3` → `python`），Windows 上只有 `python` 也能跑。
+- **回归用例必须自备夹具，不许读上一轮遗留的证据**：`scripts/测试与证据/结果.json` 是易变证据、不进包也不入库（`REL-009` 专钉），干净检出时它不存在。v1.28 前 COV/AUD 类用例直接读它，于是本机因为上一轮残留而全绿、CI 每次首跑必红——实测 2026-12-25 公开仓库 20 次运行 12 次 failure。现在这类用例要么用 `_results_fixture()`（本次已跑出的结果）要么用 `_green_results()`（矩阵用例全 PASS 的夹具，专供审计链），并通过 `CSIV_RESULTS_FILE` 指给 `sync_publish.py --mode audit`；`理论覆盖` 也移到整套测试**最后**跑。判断口径：**CI 首跑不绿 = 门禁不存在**，别把它当「外部环境噪声」。
 ### 8.1 PowerShell 环境（本机 Bash 工具缺位时）
 
 有些运行环境**没有 Bash 工具**（调用即报错），只有 PowerShell，此时按下面姿势执行，别把「工具缺位」误判成「门禁失败」：

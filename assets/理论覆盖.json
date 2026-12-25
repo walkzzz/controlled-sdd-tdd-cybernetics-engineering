@@ -115,11 +115,14 @@
       "title": "反馈延迟：纠偏成本随延迟指数增长",
       "impl": [
         "scripts/结构体检.py",
-        "scripts/巡检.py"
+        "scripts/巡检.py",
+        "scripts/采集.py"
       ],
       "cases": [
         "STR-001",
-        "PAT-004"
+        "PAT-004",
+        "TFB-001",
+        "TFB-002"
       ]
     },
     {
@@ -319,6 +322,24 @@
       ],
       "cases": [
         "DER-010"
+      ]
+    },
+    {
+      "id": "DE-tfb",
+      "kind": "度量",
+      "title": "反馈延迟 tfb：提交→第一次结论性反馈（中位数；未完成/取消/无提交时刻显式排除；<3 样本不进 H；成功率 <90% 带 caveat）",
+      "impl": [
+        "scripts/采集.py",
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "TFB-001",
+        "TFB-002",
+        "TFB-003",
+        "TFB-004",
+        "TFB-005",
+        "TFB-006",
+        "TFB-007"
       ]
     },
     {

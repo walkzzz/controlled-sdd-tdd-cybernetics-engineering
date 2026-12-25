@@ -87,6 +87,38 @@ def rec(id, tier, name, ok, evidence=None, severity=None, expected=None, actual=
                     'expected': expected, 'actual': actual, 'evidence': evidence or {}})
     print(f"{RESULTS[-1]['status']} {id} {name}")
 
+def _results_fixture(dirpath, name='结果.json'):
+    """把**本次已跑出**的用例结果写成一份夹具，供 COV/AUD 这类「读结果文件」的检查消费。
+
+    为什么必须有：`scripts/测试与证据/结果.json` 是易变证据，不进包也不入库
+    （REL-009 专门钉这件事）。所以干净检出——CI 每次首跑——它根本不存在。
+    以前这些用例直接读它：本机因为上一轮遗留而全绿，CI 首跑则必红
+    （实测 2026-12-25：公开仓库 20 次运行里 12 次 failure，全卡在这里）。
+    测试自己造证据，才不会把「上次的残留」当成「这次的事实」。
+    """
+    p = Path(dirpath) / name
+    graded = [x for x in RESULTS if x.get('status') in ('PASS', 'FAIL')]
+    p.write_text(json.dumps({'skill_version': _meta_version(),
+                             'passed': sum(1 for x in graded if x['status'] == 'PASS'),
+                             'total': len(graded), 'results': list(RESULTS)},
+                            ensure_ascii=False, indent=2), encoding='utf-8')
+    return p
+
+def _green_results(dirpath):
+    """造一份「矩阵里每个用例都 PASS」的结果夹具，专供**发布审计链**用例。
+
+    审计链用例考的是审计逻辑，前提就是「回归已经全绿」；而干净检出里没有任何结果文件。
+    拿真实矩阵的用例 id 造 PASS，比去读上一次遗留的文件更诚实：遗留文件可能来自另一台
+    机器、另一版矩阵（v1.28.0 就踩到——旧结果少 TFB-001..007，AUD-7 一次拖红 4 条审计用例）。
+    AUD-008 另有一条用例专门验证「矩阵真有洞时 AUD-7 必须失败」，所以这里造绿不会掩盖问题。
+    """
+    mx = json.loads((SKILL / 'assets' / '理论覆盖.json').read_text(encoding='utf-8'))
+    rows = [{'id': c, 'status': 'PASS'} for it in mx['items'] for c in (it.get('cases') or [])]
+    p = Path(dirpath) / 'green.json'
+    p.write_text(json.dumps({'results': rows}, ensure_ascii=False), encoding='utf-8')
+    return p
+
+
 def _mini_yaml(text):
     """【中】不依赖 PyYAML 的最小 frontmatter 解析：支持一层嵌套映射。
 
@@ -948,6 +980,7 @@ def test_release_audit():
     """AUD：回执必须能当证据用 —— 版本单调、versionId 唯一、无空转版本、字节自洽。"""
     d = tempfile.mkdtemp(prefix='csiv_aud_')
     rc = Path(d) / 'rcpt.json'
+    fx = _green_results(d)          # AUD-7 要读的结果文件：用例自备，不靠上一轮的遗留
     slug = '@user_c9c99682/controlled-sdd-tdd-cybernetics-engineering'
 
     def write(hist, top=None, **over):
@@ -958,7 +991,7 @@ def test_release_audit():
 
     def audit():
         return run(f'{PY} {q(ROOT / "sync_publish.py")} --mode audit --skill-root {q(SKILL)}',
-                   env={'CSIV_RECEIPT_FILE': str(rc)})
+                   env={'CSIV_RECEIPT_FILE': str(rc), 'CSIV_RESULTS_FILE': str(fx)})
 
     good = [
         {'version': '1.0.0', 'versionId': 11, 'contentFingerprint': 'a' * 64,
@@ -1008,13 +1041,18 @@ def test_release_audit():
 
     def audit_fake():
         return run(f'{PY} {q(ROOT / "sync_publish.py")} --mode audit --skill-root {q(fake)}',
-                   env={'CSIV_RECEIPT_FILE': str(rc)})
+                   env={'CSIV_RECEIPT_FILE': str(rc), 'CSIV_RESULTS_FILE': str(fx)})
 
     r = audit_fake()
+    # 只看 AUD-6 这一条 finding，不能用「stdout 里没有『跳过』」：AUD-7/8 在干净检出里
+    # 本来就会写「跳过」，于是这条断言实际在问「本机有没有上次的结果文件」——CI 首跑必红。
+    a6 = [f for f in (json.loads(r['stdout'] or '{}').get('findings') or [])
+          if f.get('check') == 'AUD-6']
     rec('AUD-005', '发布', '磁盘包字节与回执一致时通过（AUD-6 真的比对了磁盘）',
-        r['exit_code'] == 0 and '1234' in r['stdout'] and '跳过' not in r['stdout'],
-        {'exit_code': r['exit_code'], 'out': r['stdout'][-300:]},
-        expected='exit 0 且 AUD-6 给出真实字节数', actual=f"exit {r['exit_code']}")
+        r['exit_code'] == 0 and len(a6) == 1 and a6[0].get('ok') is True
+        and '1234' in (a6[0].get('detail') or ''),
+        {'exit_code': r['exit_code'], 'AUD-6': a6, 'out': r['stdout'][-200:]},
+        expected='exit 0 且 AUD-6 报出真实字节数 1234', actual=f"exit {r['exit_code']}")
 
     write(good, top=dict(good[1], version='1.0.1', zipBytes=9999, contentBytes=3000))
     r = audit_fake()
@@ -1035,7 +1073,7 @@ def test_release_audit():
     zpath_before = set(p.name for p in pub.glob('*.zip'))
     r = run(f'{PY} {q(ROOT / "sync_publish.py")} --mode publish --skill-root {q(fake)} '
             f'--project-root {q(fake)} --remote-version 0.0.1 --dry-run --skip-suite',
-            env={'CSIV_RECEIPT_FILE': str(rc)}, timeout=180)
+            env={'CSIV_RECEIPT_FILE': str(rc), 'CSIV_RESULTS_FILE': str(fx)}, timeout=180)
     zpath_after = set(p.name for p in pub.glob('*.zip'))
     rec('AUD-007', '发布', '回执脏时发布被阻断（blocked-audit-fail，且不产出新包）',
         r['exit_code'] == 1 and 'blocked-audit-fail' in r['stdout'] and zpath_before == zpath_after,
@@ -2478,15 +2516,13 @@ def test_theory_coverage():
     表面上 100% 覆盖。所以反向也要查——引用了结果里不存在的 id 就是悬空。
     """
     cov = SKILL / 'scripts' / '理论覆盖.py'
-    res = SKILL / 'scripts' / '测试与证据' / '结果.json'
-    r = run(f'{PY} {q(cov)} --json')
+    # 自备夹具：干净检出时 scripts/测试与证据/结果.json 不存在（它是易变证据、不入库）。
+    d0 = tempfile.mkdtemp(prefix='csiv_cov_')
+    res = _results_fixture(d0)
+    r = run(f'{PY} {q(cov)} --results {q(res)} --json')
     out = json.loads(r['stdout']) if r['stdout'].strip().startswith('{') else {}
-    rec('COV-001', '理论覆盖', '全部理论项都有 PASS 用例钉住，且实现文件都存在',
-        r['exit_code'] == 0 and out.get('ok') is True and out.get('uncovered') == []
-        and not out.get('danglingCases') and out.get('total', 0) >= 30,
-        {'total': out.get('total'), 'covered': out.get('covered'),
-         'uncovered': out.get('uncovered'), 'results': f'{out.get("resultsPassed")}/{out.get("resultsTotal")}'},
-        expected='36/36 覆盖、无悬空', actual=str(out.get('covered')) + '/' + str(out.get('total')))
+    # COV-001 的结论要等本函数末尾再落：矩阵里的 GAPREG 由本函数后面的 AUD-009 钉住，
+    # 先判就会把自己这条用例判成「未钉住」。这不是放水——AUD-009 跑完仍缺就照样红。
 
     with tempfile.TemporaryDirectory() as d:
         m = Path(d) / 'matrix.json'
@@ -2510,10 +2546,11 @@ def test_theory_coverage():
     rows = [l for l in body.splitlines() if l.strip().startswith('|') and '---' not in l
             and '现状与证据' not in l and '理论依据' not in l]
     rec('COV-003', '理论覆盖', '缺口清单被统计进覆盖报告，且每条都有补齐条件',
-        # 下限 4 不是「缺口应该这么多」，而是防「清单被悄悄掏空后报告一片绿」：
-        # v1.26 决断后缺口从 10 降到 6，若把下限写死成 10，以后每做对一件事都要改测试，
-        # 测试就会从「守卫」退化成「记账」。它守的是「别一条都没有」，不是「必须有多少」。
-        kg.get('present') is True and kg.get('rows') == len(rows) and kg.get('rows', 0) >= 4
+        # 下限 3 不是「缺口应该这么多」，而是防「清单被悄悄掏空后报告一片绿」：
+        # v1.26 决断后缺口从 10 降到 6，v1.28 落地 tfb 采集后降到 3。若把下限写死成旧值，
+        # 以后每做对一件事都要改测试，测试就会从「守卫」退化成「记账」。
+        # 它守的是「别一条都没有」，不是「必须有多少」。
+        kg.get('present') is True and kg.get('rows') == len(rows) and kg.get('rows', 0) >= 3
         and all(l.rstrip().rstrip('|').split('|')[-1].strip() for l in rows),
         {'rows': kg.get('rows'), 'mdRows': len(rows)},
         expected='缺口行数与清单一致且每条有补齐条件', actual=str(kg.get('rows')))
@@ -2525,7 +2562,7 @@ def test_theory_coverage():
         _wj(m, {"items": [{"id": "X9", "kind": "定律", "title": "没用例", "impl": ["scripts/度量.py"],
                            "cases": []}]})
         r3 = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
-                 env={'CSIV_COVERAGE_MATRIX': str(m)})
+                 env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(res)})
         o3 = json.loads(r3['stdout']) if r3['stdout'].strip().startswith('{') else {}
     rec('AUD-008', '发布', '理论覆盖不足时发布审计失败并点名 AUD-7',
         r3['exit_code'] != 0 and o3.get('status') == 'audit-fail' and 'AUD-7' in (o3.get('failed') or []),
@@ -2563,13 +2600,27 @@ def test_theory_coverage():
         _wj(m, {"items": [{"id": "K1", "kind": "定律", "title": "占位", "impl": ["scripts/度量.py"],
                            "cases": ["COV-001"]}]})
         r4 = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
-                 env={'CSIV_COVERAGE_MATRIX': str(m)})
+                 env={'CSIV_COVERAGE_MATRIX': str(m), 'CSIV_RESULTS_FILE': str(res)})
         o4 = json.loads(r4['stdout']) if r4['stdout'].strip().startswith('{') else {}
     a8 = [f for f in (o4.get('findings') or []) if f.get('check') == 'AUD-8']
     rec('AUD-009', '发布', '审计里 AUD-8 独立核对缺口清单（条数+可执行性）',
         len(a8) == 1 and a8[0]['ok'] is True and '条' in a8[0]['detail'],
         {'AUD-8': a8, 'failed': o4.get('failed')},
         expected='AUD-8 ok 且报出缺口条数', actual=str(a8))
+    # 全部用例都已跑完（含 AUD-009）——夹具要**重写一次**再判：上面那份是函数开头拍的快照，
+    # 里面还没有 AUD-009（GAPREG 这一行正是靠它钉住的）。
+    res = _results_fixture(d0)
+    r = run(f'{PY} {q(cov)} --results {q(res)} --json')
+    out = json.loads(r['stdout']) if r['stdout'].strip().startswith('{') else {}
+    rec('COV-001', '理论覆盖', '全部理论项都有 PASS 用例钉住，且实现文件都存在',
+        r['exit_code'] == 0 and out.get('ok') is True and out.get('uncovered') == []
+        and not out.get('danglingCases') and out.get('total', 0) >= 30,
+        {'total': out.get('total'), 'covered': out.get('covered'),
+         'uncovered': out.get('uncovered'),
+         'results': '%s/%s' % (out.get('resultsPassed'), out.get('resultsTotal'))},
+        expected='44/44 覆盖、无悬空',
+        actual=str(out.get('covered')) + '/' + str(out.get('total')))
+    shutil.rmtree(d0, ignore_errors=True)
 
 
 def test_patrol_laws():
@@ -3261,6 +3312,185 @@ def test_bash_runtime():
         actual='BASH=%s' % BASH)
 
 
+def test_tfb_collect():
+    """TFB-001..007：定律 1 的反馈延迟必须自己采，不许拿「单次命令时长」顶替。
+
+    这是缺口清单里「未实现」的最后一条。tfb 的定义是 **提交时刻 → 第一次结论性反馈**，
+    里面含推送排队、调度、环境拉起。最容易犯的三个错：
+      a) 拿 `--cmd` 的 `durationMedian` 当 tfb（少一个量级，然后「定律 1 已满足」）；
+      b) 把未完成/取消/跳过的运行算进样本（跑都没跑出结论，哪来的反馈时长）；
+      c) 样本只有一两个就把中位数当结论（一次夜间全量能把中位数从 8 分钟拉到 40 分钟）。
+    这三个错都会**伪装成健康**，所以每条都钉一个用例。
+    """
+    cj = SKILL / 'scripts' / '采集.py'
+    me = _load_script('度量.py')
+
+    def _log(root, rows):
+        p = root / '.csiv' / 'ci_runs.jsonl'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('\n'.join(json.dumps(r, ensure_ascii=False) for r in rows) + '\n',
+                     encoding='utf-8', newline='\n')
+        return p
+
+    def _row(sha, commit, start, end, concl='success', status='completed', name='ci'):
+        return {'sha': sha, 'commitAt': commit, 'startedAt': start, 'finishedAt': end,
+                'status': status, 'conclusion': concl, 'name': name}
+
+    # TFB-001：中位数入账；未完成 / 取消 / 无提交时刻三类各自报数、都不进样本。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _log(p, [
+            _row('aaa1', '2026-12-25T01:00:00Z', '2026-12-25T01:04:00Z', '2026-12-25T01:11:00Z'),
+            _row('bbb2', '2026-12-25T02:00:00Z', '2026-12-25T02:03:00Z', '2026-12-25T02:09:30Z',
+                 concl='failure'),
+            _row('ccc3', '2026-12-25T03:00:00Z', '2026-12-25T03:02:00Z', '2026-12-25T03:20:00Z',
+                 name='e2e-nightly'),
+            _row('ddd4', '2026-12-25T04:00:00Z', '2026-12-25T04:01:00Z', '2026-12-25T04:52:00Z',
+                 concl=None, status='in_progress'),
+            _row('eee5', '2026-12-25T05:00:00Z', '2026-12-25T05:01:00Z', '2026-12-25T05:02:00Z',
+                 concl='cancelled'),
+            _row('fff6', None, '2026-12-25T06:00:00Z', '2026-12-25T06:30:00Z'),
+        ])
+        r = run(f'{PY} {q(cj)} {q(p)} --tfb-log ".csiv/ci_runs.jsonl" --write')
+        o = json.loads(r['stdout'])
+        _ = (p / '.csiv' / '采集-tfb.json').exists()
+        written_ok = (p / '.csiv' / '采集-tfb.json').exists()
+    rec('TFB-001', '采集', 'tfb=中位数；未完成/取消/无提交时刻三类显式排除且各自报数',
+        o.get('tfb') == 11.0 and o.get('samples') == 3 and o.get('pending') == 1
+        and o.get('noFeedback') == 1 and o.get('noCommitTime') == 1
+        and o.get('mean') == 13.5 and written_ok,
+        {'tfb': o.get('tfb'), 'samples': o.get('samples'), 'pending': o.get('pending'),
+         'noFeedback': o.get('noFeedback'), 'noCommitTime': o.get('noCommitTime'),
+         'mean': o.get('mean')},
+        expected='tfb=11.0 / samples=3 / 三类各 1 / 落盘', actual=str(o.get('tfb')))
+
+    # TFB-002：超阈必须红退 3，且动作要引到定律 1（不是「继续观察」）。
+    rec('TFB-002', '采集', 'tfb 超阈（b2b 10 min）退 3，并给出分层执行的依据',
+        r['exit_code'] == 3 and o.get('overThreshold') is True
+        and '定律 1' in (o.get('split') or '') and '分层执行' in (o.get('action') or ''),
+        {'exit': r['exit_code'], 'over': o.get('overThreshold'),
+         'split': o.get('split'), 'action': o.get('action')},
+        expected='exit 3 / overThreshold=true / 动作引用定律 1', actual=str(o.get('overThreshold')))
+
+    # TFB-003：GitHub API 转储也要能算（head_commit.timestamp 才是提交时刻）。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        dump = {'workflow_runs': [
+            {'head_sha': 'aaa1aaaaaaaa', 'status': 'completed', 'conclusion': 'success',
+             'head_commit': {'timestamp': '2026-12-25T01:00:00Z'},
+             'run_started_at': '2026-12-25T01:05:00Z', 'updated_at': '2026-12-25T01:11:00Z',
+             'name': 'ci', 'event': 'push', 'run_attempt': 1},
+            {'head_sha': 'bbb2bbbbbbbb', 'status': 'completed', 'conclusion': 'failure',
+             'head_commit': {'timestamp': '2026-12-25T02:00:00Z'},
+             'run_started_at': '2026-12-25T02:02:00Z', 'updated_at': '2026-12-25T02:08:00Z',
+             'name': 'ci', 'event': 'push', 'run_attempt': 1},
+            {'head_sha': 'ccc3cccccccc', 'status': 'in_progress', 'conclusion': None,
+             'head_commit': {'timestamp': '2026-12-25T03:00:00Z'},
+             'run_started_at': '2026-12-25T03:01:00Z', 'updated_at': '2026-12-25T03:02:00Z',
+             'name': 'ci', 'event': 'push', 'run_attempt': 1},
+        ]}
+        (p / 'runs.json').write_text(json.dumps(dump), encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(cj)} {q(p)} --github-runs runs.json')
+        o = json.loads(r['stdout'])
+    rec('TFB-003', '采集', 'GitHub workflow_runs 转储可解析：提交→结论，未完成进 pending',
+        r['exit_code'] == 0 and o.get('mode') == 'github-runs' and o.get('samples') == 2
+        and o.get('tfb') == 9.5 and o.get('pending') == 1 and o.get('status') == 'small-sample',
+        {'mode': o.get('mode'), 'samples': o.get('samples'), 'tfb': o.get('tfb'),
+         'pending': o.get('pending'), 'status': o.get('status')},
+        expected='samples=2 / tfb=9.5 / pending=1 / small-sample', actual=str(o.get('tfb')))
+
+    # TFB-004：一条都算不出来时必须「不可测」，不许 0。0 分钟反馈延迟是最危险的假绿。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _log(p, [_row('ddd4', '2026-12-25T04:00:00Z', '2026-12-25T04:01:00Z',
+                      '2026-12-25T04:02:00Z', concl=None, status='queued'),
+                 _row('eee5', '2026-12-25T05:00:00Z', '2026-12-25T05:01:00Z',
+                      '2026-12-25T05:02:00Z', concl='skipped'),
+                 _row('ggg7', '2026-12-25T07:00:00Z', '2026-12-25T07:01:00Z',
+                      '2026-12-25T06:00:00Z')])
+        r = run(f'{PY} {q(cj)} {q(p)} --tfb-log ".csiv/ci_runs.jsonl"')
+        o = json.loads(r['stdout'])
+    rec('TFB-004', '采集', '无可用样本判 insufficient-data 退 2（tfb 不是 0），并逐个报排除原因',
+        r['exit_code'] == 2 and o.get('status') == 'insufficient-data' and o.get('tfb') is None
+        and o.get('skew') == 1 and o.get('noFeedback') == 1 and o.get('pending') == 1,
+        {'status': o.get('status'), 'tfb': o.get('tfb'), 'skew': o.get('skew'),
+         'noFeedback': o.get('noFeedback'), 'pending': o.get('pending')},
+        expected='exit 2 / tfb=null / skew=1 noFeedback=1 pending=1',
+        actual=str(o.get('tfb')))
+
+    # TFB-005：路径写错时不许静默成「没有 CI 记录」——那是把「没找到文件」说成「项目没 CI」。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = run(f'{PY} {q(cj)} {q(p)} --tfb-log ".csiv/nope*.jsonl"')
+        o = json.loads(r['stdout'])
+    rec('TFB-005', '采集', '--tfb-log 匹配不到文件时报 error 退 2，不假装「0 行」',
+        r['exit_code'] == 2 and o.get('status') == 'error'
+        and '没有匹配到任何文件' in (o.get('reason') or ''),
+        {'status': o.get('status'), 'reason': o.get('reason')},
+        expected='exit 2 / error / 明说没匹配到', actual=str(o.get('status')))
+
+    # TFB-006：小样本与不可测都不得驱动 H。tfb 是 H 里权重最小的项，但它一旦被填成 0
+    # 或填成「跑一次测试的耗时」，H 就会显得比真相更好——权重小不等于可以随便填。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _log(p, [_row('aaa1', '2026-12-25T01:00:00Z', '2026-12-25T01:04:00Z',
+                      '2026-12-25T01:11:00Z'),
+                 _row('bbb2', '2026-12-25T02:00:00Z', '2026-12-25T02:03:00Z',
+                      '2026-12-25T02:09:00Z')])
+        run(f'{PY} {q(cj)} {q(p)} --tfb-log ".csiv/ci_runs.jsonl" --write')
+        small = me.derive_feedback_latency(p)
+        (p / 'obs.json').write_text(json.dumps({'p': 0.97, 'c': 0.9, 'e': 0.02}),
+                                    encoding='utf-8', newline='\n')
+        r1 = run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(p)} --input {q(p / "obs.json")} --derive-tfb')
+        o1 = json.loads(r1['stdout'])
+        # 换成 3 个样本（ok）：此时才允许进 H
+        _log(p, [_row('aaa1', '2026-12-25T01:00:00Z', '2026-12-25T01:04:00Z',
+                      '2026-12-25T01:11:00Z'),
+                 _row('bbb2', '2026-12-25T02:00:00Z', '2026-12-25T02:03:00Z',
+                      '2026-12-25T02:09:00Z'),
+                 _row('ccc3', '2026-12-25T03:00:00Z', '2026-12-25T03:02:00Z',
+                      '2026-12-25T03:10:00Z')])
+        run(f'{PY} {q(cj)} {q(p)} --tfb-log ".csiv/ci_runs.jsonl" --write')
+        r2 = run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(p)} --input {q(p / "obs.json")} --derive-tfb')
+        o2 = json.loads(r2['stdout'])
+    rec('TFB-006', '度量', 'tfb 接线：small-sample 不进 H（values.tfb=null），ok 才进 H',
+        small.get('tfb') is None and small.get('status') == 'small-sample'
+        and o1['values'].get('tfb') is None and 'tfb 不进 H' in (o1.get('hint') or '')
+        and o2['values'].get('tfb') == 10.0
+        and any(g['metric'].startswith('反馈时长') and g['value'] == 10.0
+                for g in (o2.get('thresholdGaps') or [])),
+        {'smallStatus': small.get('status'), 'smallTfb': small.get('tfb'),
+         'values1': o1['values'].get('tfb'), 'hint1': (o1.get('hint') or '')[:60],
+         'values2': o2['values'].get('tfb'), 'H2': o2.get('H')},
+        expected='小样本 null / 3 样本中位数 10.0 进 H', actual=str(o2['values'].get('tfb')))
+
+    # TFB-007：快红伪装成达标。失败比成功结束得早，于是「红得多」会让 tfb 更好看。
+    # 实测（本技能自己的仓库 walkzzz/controlled-sdd-tdd-cybernetics-engineering，20 次运行 12 次
+    # failure）：tfb 只有 0.88 min，单看数字「定律 1 完全达标」，真相是 CI 第一步就挂了。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        rows = []
+        for i, concl in enumerate(['failure', 'failure', 'failure', 'success']):
+            rows.append(_row('r%d' % i, '2026-12-25T%02d:00:00Z' % (i + 1),
+                             '2026-12-25T%02d:00:10Z' % (i + 1),
+                             '2026-12-25T%02d:00:%02dZ' % (i + 1, 40 if concl == 'failure' else 50),
+                             concl=concl))
+        _log(p, rows)
+        r = run(f'{PY} {q(cj)} {q(p)} --tfb-log ".csiv/ci_runs.jsonl" --write')
+        o = json.loads(r['stdout'])
+        rd = me.derive_feedback_latency(p)
+    rec('TFB-007', '采集', 'tfb 达标但成功率 <90% 时带 qualityCaveat，延迟数字不许单独当成绩',
+        r['exit_code'] == 0 and o.get('overThreshold') is False
+        and o.get('successRate') == 0.25 and o.get('qualityCaveat') is True
+        and '先修红' in (o.get('caveat') or '')
+        and rd.get('tfb') is not None and '先修红' in (rd.get('note') or ''),
+        {'tfb': o.get('tfb'), 'successRate': o.get('successRate'),
+         'qualityCaveat': o.get('qualityCaveat'), 'caveat': (o.get('caveat') or '')[:80],
+         'deriveNote': (rd.get('note') or '')[:80]},
+        expected='successRate=0.25 / qualityCaveat=true / 度量侧 note 带同一警告',
+        actual=str(o.get('successRate')))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -3293,11 +3523,11 @@ def main():
     test_layers_skeleton()
     test_layer_bridge_gaps()
     test_backfill_fields()
-    test_theory_coverage()
     test_patrol_laws()
     test_close_bridge()
     test_license_terms()
     test_flaky_collect()
+    test_tfb_collect()
     test_quarantine()
     test_mutation()
     test_import_shadow()
@@ -3308,6 +3538,10 @@ def main():
     test_retro_close()
     test_exit_contract()
     bases = test_scale(); test_state_machine(); test_concurrency(bases); test_compat_ci()
+    # 理论覆盖放在**最后**：它判的是「每个理论项都有 PASS 用例钉住」，只有整套跑完才谈得上完整。
+    # v1.28 之前它在中间，矩阵里排在它之后的用例（AUTO/ENV/CLO…）必然「未钉住」，
+    # 本机靠着上一轮遗留的结果文件勉强绿，干净检出（CI 首跑）必红。
+    test_theory_coverage()
     after = _tree_bytes()
     dirty, exempt = _iso_diff(before, after)
     if dirty:

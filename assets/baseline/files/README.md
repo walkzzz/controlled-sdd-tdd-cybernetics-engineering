@@ -51,6 +51,8 @@ python scripts/成熟度.py <项目根>                            # 定级 M1-M
 python scripts/结构体检.py 层级.json                         # 判金字塔形状 / 内环速度 / 断言密度（定律 2）
 python scripts/巡检.py <项目根> --risk b2b                   # 外环：四层证据 + S(t) 逐项趋势 + 七定律体检 + 五问 -> .csiv/周报.md（自动读 .csiv/layers.json）
 python scripts/采集.py <项目根> --junit ".csiv/runs/run*.xml"  # 定律 5：多份 junit → 用例级 f（真值）；--cmd "命令" --repeat 3 只给下界 fCmd，f 留空
+python scripts/采集.py <项目根> --github-tfb --repo owner/name --write  # 定律 1：tfb = 提交→第一次结论性反馈（中位数）；成功率<90% 带 qualityCaveat
+python scripts/度量.py <项目根> --input 观测.json --derive-tfb # tfb 从 .csiv/采集-tfb.json 入 S(t)；样本<3 不进 H
 python scripts/隔离.py <项目根> --from .csiv/采集-flaky.json  # 定律 5：隔离候选（默认只读）；--apply 写盘、--check 超期退 3、--total 算隔离率
 python scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q"  # 定律 3 充分性：MS = killed/(killed+survived)，基线红拒答
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测

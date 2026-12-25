@@ -19,6 +19,9 @@
     python3 scripts/度量.py <项目根> --input m.json            # 只算
     python3 scripts/度量.py <项目根> --input m.json --write    # 追加进 .csiv/metrics.json
     python3 scripts/度量.py <项目根> --report                  # 由 metrics.json 出周报
+    python3 scripts/度量.py <项目根> --input m.json --derive-c --derive-d --derive-tau --derive-tfb
+        # 四个派生入口：cΔ 来自 diff∩覆盖率、d 来自台账÷源码千行、τ 来自 at/closed_at、
+        # tfb 来自 采集.py 的产物（只认「提交 → 结论性反馈」口径，样本 <3 不进 H）
 退出码：0 正常；3 预警（H < 0.10）或缺数据；2 参数/输入错误。
 """
 from __future__ import annotations
@@ -703,6 +706,47 @@ def derive_mttr(project: Path, min_severity: str = "major") -> Dict[str, Any]:
             "note": "按 severity ≥ %s 的 %d 条已关闭条目取均值" % (min_severity, len(pairs))}
 
 
+def derive_feedback_latency(project: Path, path: Optional[str] = None) -> Dict[str, Any]:
+    """读 `采集.py` 的产物给 tfb（定律 1）。**只认「提交 → 结论性反馈」口径**。
+
+    为什么不让调用方自己填 tfb：填进去的多半是「跑一次测试要多久」，那不含排队与调度，
+    比真实反馈延迟小一个量级（`采集.py` 的 `--cmd` 也只给单次命令时长）。所以这里只读
+    采集器落盘的结果，并且：
+      - `insufficient-data`（没有可算样本）→ tfb 留空，不许 0；
+      - `small-sample`（样本 < 3）→ 有值但**不进 H**：小样本只作趋势；
+      - 只有 `ok` 才返回数值。
+    """
+    p = Path(path) if path else project / ".csiv" / "采集-tfb.json"
+    if not p.exists():
+        return {"tfb": None, "note": "没有 %s：先跑 采集.py --tfb-log/--github-tfb --write；"
+                                    "tfb 只能是「提交 → 第一次结论性反馈」的时长，"
+                                    "不接受单次命令耗时冒充" % p.as_posix()}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"tfb": None, "note": "%s 不可解析: %s" % (p.name, exc)}
+    if not isinstance(doc, dict):
+        return {"tfb": None, "note": "%s 不是对象：期望 采集.py 的 JSON 结构" % p.name}
+    status = str(doc.get("status") or "")
+    keep = {k: doc.get(k) for k in ("samples", "pending", "noCommitTime", "noFeedback",
+                                    "skew", "badTime", "deduped", "queueMedian", "execMedian",
+                                    "successRate", "conclusions", "qualityCaveat", "caveat")}
+    if status == "ok" and isinstance(doc.get("tfb"), (int, float)):
+        note = ("来源 %s：%s 个样本的中位数（排队 %s min / 执行 %s min）"
+                % (p.as_posix(), doc.get("samples"), doc.get("queueMedian"),
+                   doc.get("execMedian")))
+        if doc.get("caveat"):
+            # 延迟达标但大半运行是红的：这条必须跟着 tfb 一起进结论，否则「tfb=0.9 min」
+            # 会被单独摘出来当成绩——快红恰恰最容易冒充达标。
+            note += "；" + str(doc["caveat"])
+        return dict(keep, tfb=float(doc["tfb"]), status=status, note=note)
+    return dict(keep, tfb=None, status=status or "unknown",
+                tfbPartial=doc.get("tfb"),
+                note="采集器判 %s（样本 %s）：%s"
+                     % (status or "unknown", doc.get("samples"),
+                        doc.get("reason") or doc.get("note") or ""))
+
+
 def threshold_gaps(m: Dict[str, Any], risk: str) -> List[Dict[str, Any]]:
     th = THRESHOLDS[risk]
     out = []
@@ -819,6 +863,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="d 从台账缺陷数 ÷ git 源码千行推（台账缺失或有窗口不可比时如实标注）")
     ap.add_argument("--derive-tau", action="store_true",
                     help="τ 从台账 at 与 closed_at 推（缺关闭时间则报不可测，不估中位数）")
+    ap.add_argument("--derive-tfb", action="store_true",
+                    help="tfb 从 采集.py 的 .csiv/采集-tfb.json 读（只认提交→结论性反馈，样本 <3 不进 H）")
+    ap.add_argument("--tfb-file", help="tfb 采集结果路径（默认 .csiv/采集-tfb.json）")
     ap.add_argument("--window-days", type=int, help="d 的统计窗口（天），默认用台账全期")
     ap.add_argument("--min-severity", choices=("blocker", "critical", "major", "minor", "trivial"),
                     help="d/τ 只统计该严重度及以上")
@@ -860,6 +907,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     change: Dict[str, Any] = {}
     density: Dict[str, Any] = {}
     mttr: Dict[str, Any] = {}
+    feedback: Dict[str, Any] = {}
     if args.derive_e and pick(raw, "e") is None:
         escape = derive_escape_rate(project)
         if escape.get("e") is not None:
@@ -876,6 +924,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         mttr = derive_mttr(project, args.min_severity or "major")
         if mttr.get("tau") is not None:
             raw = dict(raw, tau=mttr["tau"])
+    if args.derive_tfb and pick(raw, "tfb") is None:
+        feedback = derive_feedback_latency(project, args.tfb_file)
+        if feedback.get("tfb") is not None:
+            raw = dict(raw, tfb=feedback["tfb"])
     m = compute(raw, last)
     result: Dict[str, Any] = {"status": m["status"], "risk": args.risk,
                               "thresholds": THRESHOLDS[args.risk], "measured_at": utcnow(),
@@ -909,6 +961,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if mttr.get("tau") is None:
             result["hint"] = ((result.get("hint") or "") +
                               " τ 不可测：" + str(mttr.get("note") or "")).strip()
+    if feedback:
+        result["feedbackLatencyDerivation"] = feedback
+        if feedback.get("tfb") is None:
+            result["hint"] = ((result.get("hint") or "") +
+                              " tfb 不进 H：" + str(feedback.get("note") or "")).strip()
 
     if args.write and m["status"] == "ok":
         entry = {"at": result["measured_at"], "week": args.week, "risk": args.risk,

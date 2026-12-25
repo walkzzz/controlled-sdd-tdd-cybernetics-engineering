@@ -1113,12 +1113,16 @@ def audit_release(skill_root: Path) -> Dict[str, Any]:
     # AUD-7 把「理论 → 用例」的覆盖也纳入发布前审计：理论项没有 PASS 用例钉住
     # 时，文档写得再全也是没落地的许诺。没有回归结果文件时判「未跑」，不算失败。
     cov_py = Path(__file__).with_name("理论覆盖.py")
-    res_json = Path(__file__).with_name("测试与证据") / "结果.json"
+    # 允许从外面指定回归结果（`CSIV_RESULTS_FILE`）：这份文件是易变证据、不进包也不入库，
+    # 干净检出时根本不存在。用例必须能自备夹具，否则「本机有上次遗留就绿、CI 首跑必红」。
+    res_json = Path(os.environ.get("CSIV_RESULTS_FILE")
+                    or (Path(__file__).with_name("测试与证据") / "结果.json"))
     _cov: Optional[Dict[str, Any]] = None
     if cov_py.exists() and res_json.exists():
         try:
             import subprocess as _sp
-            _r = _sp.run([sys.executable, str(cov_py), "--json"], capture_output=True, text=True,
+            _r = _sp.run([sys.executable, str(cov_py), "--results", str(res_json), "--json"],
+                         capture_output=True, text=True,
                          encoding="utf-8", errors="replace", timeout=120)
             _d = json.loads(_r.stdout or "{}")
             _cov = _d
