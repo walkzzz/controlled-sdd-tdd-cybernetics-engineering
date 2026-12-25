@@ -53,6 +53,7 @@ python scripts/巡检.py <项目根> --risk b2b                   # 外环：四
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
 python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 落 L1/L2/L3 + .csiv/layers.json 骨架（空槽位为 null）
 python scripts/补字段.py <项目根>                             # 历史台账缺 found_at/closed_at？列出缺口；--template 出待填表，--apply 回填
+python scripts/理论覆盖.py                                   # 理论项 → 实现 → 用例 覆盖审计（发布审计 AUD-7 会跑同一件事）
 bash scripts/gate.sh M <项目根>                              # 有 gate_mode 时自动过 度量门.py
 ```
 

@@ -1067,6 +1067,25 @@ def audit_release(skill_root: Path) -> Dict[str, Any]:
     else:
         add("AUD-6", True, "本机无该版本 zip 留存（%s），跳过磁盘核对，不计为失败" % out_dir)
 
+    # AUD-7 把「理论 → 用例」的覆盖也纳入发布前审计：理论项没有 PASS 用例钉住
+    # 时，文档写得再全也是没落地的许诺。没有回归结果文件时判「未跑」，不算失败。
+    cov_py = Path(__file__).with_name("理论覆盖.py")
+    res_json = Path(__file__).with_name("测试与证据") / "结果.json"
+    if cov_py.exists() and res_json.exists():
+        try:
+            import subprocess as _sp
+            _r = _sp.run([sys.executable, str(cov_py), "--json"], capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=120)
+            _d = json.loads(_r.stdout or "{}")
+            add("AUD-7", bool(_d.get("ok")),
+                "理论覆盖 %s/%s 项（未钉住：%s；悬空用例：%s）"
+                % (_d.get("covered"), _d.get("total"),
+                   _d.get("uncovered") or "无", _d.get("danglingCases") or "无"))
+        except Exception as exc:  # 覆盖审计自身出错不掩盖发布结论，但必须留痕
+            add("AUD-7", False, "理论覆盖审计执行失败：%s" % exc)
+    else:
+        add("AUD-7", True, "无回归结果或覆盖脚本，跳过理论覆盖核对，不计为失败")
+
     failed = [f["check"] for f in findings if not f["ok"]]
     return {"action": "audit", "status": "audit-pass" if not failed else "audit-fail",
             "version": rcpt.get("version"), "versionId": rcpt.get("versionId"),

@@ -2432,6 +2432,52 @@ def test_backfill_fields():
         expected='三份全 rejected 退 2，台账字节不变', actual=str(codes))
 
 
+def test_theory_coverage():
+    """COV-001..002：理论项必须指向能跑的用例，矩阵引用悬空必须报出来。
+
+    这条用例防的是「矩阵自我粉饰」：把 cases 写成文档章节号、或写了已删掉的用例 id，
+    表面上 100% 覆盖。所以反向也要查——引用了结果里不存在的 id 就是悬空。
+    """
+    cov = SKILL / 'scripts' / '理论覆盖.py'
+    res = SKILL / 'scripts' / '测试与证据' / '结果.json'
+    r = run(f'{PY} {q(cov)} --json')
+    out = json.loads(r['stdout']) if r['stdout'].strip().startswith('{') else {}
+    rec('COV-001', '理论覆盖', '全部理论项都有 PASS 用例钉住，且实现文件都存在',
+        r['exit_code'] == 0 and out.get('ok') is True and out.get('uncovered') == []
+        and not out.get('danglingCases') and out.get('total', 0) >= 30,
+        {'total': out.get('total'), 'covered': out.get('covered'),
+         'uncovered': out.get('uncovered'), 'results': f'{out.get("resultsPassed")}/{out.get("resultsTotal")}'},
+        expected='36/36 覆盖、无悬空', actual=str(out.get('covered')) + '/' + str(out.get('total')))
+
+    with tempfile.TemporaryDirectory() as d:
+        m = Path(d) / 'matrix.json'
+        _wj(m, {"items": [
+            {"id": "X1", "kind": "定律", "title": "伪造", "impl": ["scripts/度量.py"],
+             "cases": ["NOPE-999"]},
+            {"id": "X2", "kind": "定律", "title": "有实现无用例", "impl": ["scripts/度量.py"], "cases": []}]})
+        r2 = run(f'{PY} {q(cov)} --matrix {q(m)} --results {q(res)} --json')
+        o2 = json.loads(r2['stdout'])
+    rec('COV-002', '理论覆盖', '悬空用例与无用例项都被判出来，不许静默 100%',
+        r2['exit_code'] == 2 and o2['uncovered'] == ['X1', 'X2']
+        and o2['danglingCases'] == ['NOPE-999'],
+        {'uncovered': o2['uncovered'], 'dangling': o2['danglingCases']},
+        expected='X1/X2 未覆盖、NOPE-999 悬空', actual=str(o2['uncovered']))
+
+    # AUD-7 是「覆盖结果接进发布审计」的那一段。分支没被走过就等于没接：
+    # 给审计喂一份含未钉住项的矩阵，它必须 audit-fail 并点名 AUD-7。
+    with tempfile.TemporaryDirectory() as d:
+        m = Path(d) / 'bad.json'
+        _wj(m, {"items": [{"id": "X9", "kind": "定律", "title": "没用例", "impl": ["scripts/度量.py"],
+                           "cases": []}]})
+        r3 = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
+                 env={'CSIV_COVERAGE_MATRIX': str(m)})
+        o3 = json.loads(r3['stdout']) if r3['stdout'].strip().startswith('{') else {}
+    rec('AUD-008', '发布', '理论覆盖不足时发布审计失败并点名 AUD-7',
+        r3['exit_code'] != 0 and o3.get('status') == 'audit-fail' and 'AUD-7' in (o3.get('failed') or []),
+        {'status': o3.get('status'), 'failed': o3.get('failed'), 'exit': r3['exit_code']},
+        expected='audit-fail / failed 含 AUD-7', actual=str(o3.get('status')))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2464,6 +2510,7 @@ def main():
     test_layers_skeleton()
     test_layer_bridge_gaps()
     test_backfill_fields()
+    test_theory_coverage()
     test_license_terms()
     test_line_endings()
     test_retro_close()
