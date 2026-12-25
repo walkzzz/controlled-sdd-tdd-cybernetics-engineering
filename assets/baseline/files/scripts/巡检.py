@@ -241,7 +241,12 @@ def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
 def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     mo, me = _load("成熟度.py"), _load("度量.py")
     mat = mo.assess(project)
-    doc = me.load_history(project)
+    corrupt_note = None
+    try:
+        doc = me.load_history(project)
+    except Exception as exc:  # MetricsCorrupted：损坏要报出来，但巡检本身不能崩
+        doc = {"schema": 1, "history": []}
+        corrupt_note = "metrics.json 损坏：%s" % exc
     hist = [h for h in (doc.get("history") or []) if isinstance(h, dict) and h.get("H") is not None]
     latest = hist[-1] if hist else None
     if latest is not None and not latest.get("band"):
@@ -292,7 +297,8 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
     findings: List[Dict[str, str]] = []
     if latest is None:
         findings.append({"item": "状态向量不可测",
-                         "detail": "metrics.json 没有 H 非 null 的样本：按 A1，不可观测不能算健康",
+                         "detail": corrupt_note or
+                                   "metrics.json 没有 H 非 null 的样本：按 A1，不可观测不能算健康",
                          "basis": "A1"})
     else:
         if latest.get("band") == "alert":

@@ -2611,11 +2611,11 @@ def test_theory_coverage():
     rows = [l for l in body.splitlines() if l.strip().startswith('|') and '---' not in l
             and '现状与证据' not in l and '理论依据' not in l]
     rec('COV-003', '理论覆盖', '缺口清单被统计进覆盖报告，且每条都有补齐条件',
-        # 下限 3 不是「缺口应该这么多」，而是防「清单被悄悄掏空后报告一片绿」：
-        # v1.26 决断后缺口从 10 降到 6，v1.28 落地 tfb 采集后降到 3。若把下限写死成旧值，
-        # 以后每做对一件事都要改测试，测试就会从「守卫」退化成「记账」。
+        # 下限不是「缺口应该这么多」，而是防「清单被悄悄掏空后报告一片绿」：
+        # v1.26 决断后从 10 降到 6，v1.28 落地 tfb 采集后降到 3，v1.29 落地混沌工程后降到 2。
+        # 若把下限写死成旧值，以后每做对一件事都要改测试，测试就会从「守卫」退化成「记账」。
         # 它守的是「别一条都没有」，不是「必须有多少」。
-        kg.get('present') is True and kg.get('rows') == len(rows) and kg.get('rows', 0) >= 3
+        kg.get('present') is True and kg.get('rows') == len(rows) and kg.get('rows', 0) >= 2
         and all(l.rstrip().rstrip('|').split('|')[-1].strip() for l in rows),
         {'rows': kg.get('rows'), 'mdRows': len(rows)},
         expected='缺口行数与清单一致且每条有补齐条件', actual=str(kg.get('rows')))
@@ -3420,6 +3420,49 @@ def test_bash_runtime():
         actual=fixed)
 
 
+def test_chaos():
+    """CHA-001..006：混沌工程——主动注入坏状态，验证「不静默、不假绿、可恢复」。
+
+    背景（v1.29.0 真缺陷三连）：
+      1. `write_metrics` 直接覆盖写 → 写盘中崩溃留半截 JSON；
+      2. `load_history` 把「解析失败」当「没有历史」→ 下一次写把 52 周历史清成 1 条；
+      3. `度量门.gate_mode` 读到损坏 state.json 得 ""，主流程走 no-gate 并 **退出 0**，
+         理由是「项目未接线」——闸门凭空消失，还会误导读者去接线。
+    这三条都**在正常状态下完全看不见**，只有主动把文件弄坏才会暴露：这正是定律 6 的
+    「抽样」从被动等故障改成主动造故障。用例只判两件事：坏状态必须显式失败；原件不许被改。
+    """
+    cj = SKILL / 'scripts' / '混沌.py'
+    r = run(f'{PY} {q(cj)} --json')
+    o = {}
+    try:
+        o = json.loads([ln for ln in (r['stdout'] or '').splitlines()
+                        if ln.strip().startswith('{')][-1])
+    except Exception:
+        o = {}
+    scen = {s.get('id'): s for s in (o.get('scenarios') or []) if isinstance(s, dict)}
+    exp = {'CHA-001': '半截 metrics.json → 退出 2 + metrics-corrupted + 原件不变',
+           'CHA-002': '写历史原子 + .bak = 上一版 + 无 .tmp 残留',
+           'CHA-003': 'state.json 损坏 → 退出 3 + corrupt-state + block',
+           'CHA-004': 'metrics 损坏 → metricsCorrupted=true 且说明写「损坏」',
+           'CHA-005': '基线翻转一位 → heal verify 非零并点名该文件',
+           'CHA-006': '损坏时 --report 退 2，不拿空历史编周报'}
+    grp = {'CHA-001': '混沌', 'CHA-002': '混沌', 'CHA-003': '混沌',
+           'CHA-004': '混沌', 'CHA-005': '混沌', 'CHA-006': '混沌'}
+    for cid, want in exp.items():
+        s = scen.get(cid)
+        if s is None:
+            rec(cid, grp[cid], want, False, {'error': '场景未产出结果',
+                                             'stdout': (r['stdout'] or '')[-200:]},
+                expected=want, actual='缺失')
+            continue
+        ok = bool(s.get('passed'))
+        note = '（跳过：本机无 bash）' if s.get('skipped') else ''
+        rec(cid, grp[cid], s.get('title') or want, ok,
+            {'actual': s.get('actual'), 'skipped': s.get('skipped'),
+             'exit': r['exit_code']},
+            expected=want, actual=str(s.get('actual')) + note)
+
+
 def test_tfb_collect():
     """TFB-001..007：定律 1 的反馈延迟必须自己采，不许拿「单次命令时长」顶替。
 
@@ -3642,6 +3685,7 @@ def main():
     test_field_semantics()
     test_auto_close()
     test_bash_runtime()
+    test_chaos()
     test_line_endings()
     test_retro_close()
     test_exit_contract()

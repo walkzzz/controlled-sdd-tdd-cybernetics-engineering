@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -782,30 +783,50 @@ def loop_value_rate(project: Path) -> Dict[str, Any]:
     return {"rate": rate, "closed": len(closed), "asseted": len(asseted), "note": note}
 
 
+class MetricsCorrupted(Exception):
+    """`.csiv/metrics.json` 存在但解析不了 —— 必须与「还没有历史」区分开。
+
+    2026-12-25 混沌实测：`write_metrics` 直接覆盖写，进程在中途挂掉会留下半截 JSON；
+    而旧的 `load_history` 把「解析失败」当成「没有历史」返回空 doc，紧接着 `--write`
+    就把 52 周历史**整份覆盖成 1 条**——数据丢了，还一片绿。
+    「损坏 ≠ 没有」是本技能的核心纪律（A1 可观测才可控），读取侧也必须守。
+    """
+
+
 def load_history(project: Path) -> Dict[str, Any]:
     p = project / ".csiv" / "metrics.json"
     if not p.exists():
         return {"schema": 1, "history": []}
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("history"), list):
-            return data
-    except (OSError, ValueError):
-        pass
-    return {"schema": 1, "history": []}
+    except (OSError, ValueError) as exc:
+        raise MetricsCorrupted("metrics.json 存在但读不出：%s" % exc)
+    if not (isinstance(data, dict) and isinstance(data.get("history"), list)):
+        raise MetricsCorrupted("metrics.json 结构不对：缺 history 数组")
+    return data
 
 
 def write_metrics(project: Path, entry: Dict[str, Any]) -> Path:
+    """原子写 + 留一份 .bak。
+
+    直接 `write_text` 的窗口期是「文件已截断、内容还没写完」——这时候崩溃/断电就得到
+    半截 JSON，而半截 JSON 一旦被当成「没有历史」，下一次写就把全部历史清掉。
+    先写 `metrics.json.tmp` 再 `os.replace`（同盘原子），并把旧文件复制成 `.bak`。
+    """
     csiv = project / ".csiv"
     csiv.mkdir(parents=True, exist_ok=True)
-    doc = load_history(project)
+    doc = load_history(project)  # 损坏时这里直接抛，绝不拿空 doc 覆盖
     doc.setdefault("history", []).append(entry)
     doc["history"] = doc["history"][-52:]
     doc["latest"] = entry
     doc["schema"] = 1
     path = csiv / "metrics.json"
-    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8", newline="\n")
+    if path.exists():
+        (csiv / "metrics.json.bak").write_bytes(path.read_bytes())
+    tmp = csiv / "metrics.json.tmp"
+    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8", newline="\n")
+    os.replace(str(tmp), str(path))
     return path
 
 
@@ -876,13 +897,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
         return 2
 
-    if args.report and not args.input:
-        text = week_report(project, args.risk)
-        out = project / ".csiv" / "周报.md"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8", newline="\n")
-        print(text)
-        return 0
+    # 损坏必须是显式失败：既不能当成「没有历史」继续写（会清空历史），
+    # 也不能崩出一堆 traceback（读者只会去改代码，不会去恢复数据）。
+    def _corrupt(exc: Exception) -> int:
+        bak = project / ".csiv" / "metrics.json.bak"
+        print(json.dumps({"status": "metrics-corrupted",
+                          "reason": str(exc),
+                          "recover": ("有备份可恢复：copy %s -> metrics.json" % bak) if bak.exists()
+                                     else "无 .bak 备份，需人工确认用哪份历史继续"},
+                         ensure_ascii=False))
+        return 2
+
+    try:
+        if args.report and not args.input:
+            text = week_report(project, args.risk)
+            out = project / ".csiv" / "周报.md"
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(text, encoding="utf-8", newline="\n")
+            print(text)
+            return 0
+    except MetricsCorrupted as exc:
+        return _corrupt(exc)
 
     if not args.input:
         print(json.dumps({"status": "error", "reason": "需要 --input（观测 JSON）或 --report"}, ensure_ascii=False))
@@ -897,7 +932,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"status": "error", "reason": "观测 JSON 必须是对象"}, ensure_ascii=False))
         return 2
 
-    doc = load_history(project)
+    try:
+        doc = load_history(project)
+    except MetricsCorrupted as exc:
+        return _corrupt(exc)
     last = None
     for entry in reversed(doc.get("history") or []):
         if entry.get("H") is not None:
@@ -970,12 +1008,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.write and m["status"] == "ok":
         entry = {"at": result["measured_at"], "week": args.week, "risk": args.risk,
                  "H": m["H"], "band": m["band"]}
-        entry.update({k: m["values"].get(k) for k in W})
-        if args.intervention:
-            # 不记录干预，`成熟度.py` 的自适应证据永远是 0，M5 结构上不可达——
-            # 「改变了什么、凭什么」必须是数据的一部分，不是复盘里的口头补充。
-            entry["interventions"] = "；".join(args.intervention)
-        result["written"] = str(write_metrics(project, entry))
+        try:
+            entry.update({k: m["values"].get(k) for k in W})
+            if args.intervention:
+                # 不记录干预，`成熟度.py` 的自适应证据永远是 0，M5 结构上不可达——
+                # 「改变了什么、凭什么」必须是数据的一部分，不是复盘里的口头补充。
+                entry["interventions"] = "；".join(args.intervention)
+            result["written"] = str(write_metrics(project, entry))
+        except MetricsCorrupted as exc:
+            return _corrupt(exc)
 
     print(json.dumps(result, ensure_ascii=False))
     if m["status"] != "ok":

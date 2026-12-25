@@ -53,6 +53,17 @@ def _read_json(p: Path) -> Optional[Any]:
         return None
 
 
+def _json_state(p: Path) -> str:
+    """missing / ok / corrupt —— 损坏不能当「没接线」，否则补救动作给错。"""
+    if not p.exists():
+        return "missing"
+    try:
+        json.loads(p.read_text(encoding="utf-8"))
+        return "ok"
+    except (OSError, ValueError):
+        return "corrupt"
+
+
 def probe_l1(project: Path) -> Dict[str, Any]:
     for rel in EXIT_CRITERIA_CANDIDATES:
         f = project / rel
@@ -89,6 +100,10 @@ def probe_l2(project: Path) -> Dict[str, Any]:
                     "latestH": doc.get("H"), "note": "单次样例（%s），无历史趋势" % rel}
         if p.exists():
             empty_seen = rel if empty_seen is None else empty_seen
+            if _json_state(p) == "corrupt":
+                return {"present": False, "samples": 0, "path": rel, "corrupted": True,
+                        "note": "%s 存在但解析失败（损坏）：按不可测处理，"
+                                "先恢复 .bak 再谈历史，别当成「还没测量」" % rel}
     if empty_seen:
         return {"present": False, "samples": 0, "path": empty_seen,
                 "note": "%s 存在但 history 为空：接线做了，测量还没成功落盘一次"
@@ -98,7 +113,11 @@ def probe_l2(project: Path) -> Dict[str, Any]:
 
 
 def probe_l3(project: Path) -> Dict[str, Any]:
-    st = _read_json(project / ".csiv" / "state.json")
+    p3 = project / ".csiv" / "state.json"
+    if _json_state(p3) == "corrupt":
+        return {"present": False, "gate_mode": "corrupt", "corrupted": True,
+                "note": ".csiv/state.json 损坏：档位未知，按未接线记账（不许猜成 alarm）"}
+    st = _read_json(p3)
     if not isinstance(st, dict):
         return {"present": False, "gate_mode": "none",
                 "note": "没有 .csiv/state.json（门禁未接线）"}

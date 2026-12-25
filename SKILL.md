@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.28.2
+  version: 1.29.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.28.2
+version: 1.29.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -173,7 +173,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 - 需要工件模板 → `references/templates.md`
 - 做自评或成熟度评估 → `references/maturity-and-evals.md`
 - **要公理、定律、阈值口径、H 公式与失控诊断 → `references/system-theory.md`（理论基线，脚本是它的执行器）**
-- **想知道「还有多少理论没落地」→ `references/缺口清单.md`（10 条已登记：本机不可测 / 未实现 / 待拍板，每条带补齐条件；`scripts/理论覆盖.py` 会统计条数并校验补齐条件不是空话）**
+- **想知道「还有多少理论没落地」→ `references/缺口清单.md`（2 条已登记：本机不可测 1 + 已拍板 1，每条带补齐条件；`scripts/理论覆盖.py` 会统计条数并校验补齐条件不是空话）**
 - 需要 TDD 微循环手感、变绿换挡、测试取舍与提交前自查 → `references/tdd-craft.md`（语言无关）
 - 需要 SDD 规格写法、验收判据、delta 规格与可追踪矩阵 → `references/sdd-craft.md`（语言无关）
 - 需要 BDD 行为场景、规则 + 示例表与可执行验收分层 → `references/bdd-craft.md`（语言无关）
@@ -256,6 +256,14 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 
 **反馈延迟 tfb 的采集口径（定律 1）**：`tfb` 只认「**提交时刻 → 第一次结论性反馈**」，取中位数。三种入口：`--tfb-log ".csiv/ci_runs.jsonl"`（任意 CI 导出的通用记录）、`--github-runs runs.json`（GitHub Actions `workflow_runs` 响应转储，离线可跑）、`--github-tfb --repo owner/name [--workflow ci.yml] [--limit 20]`（实时，token 取 `$GITHUB_TOKEN`）。`python3 scripts/度量.py <项目根> --input 观测.json --derive-tfb` 读它的产物 `.csiv/采集-tfb.json` 入 S(t)。四条硬口径：**未完成 / 取消跳过 / 无提交时刻 / 反馈早于提交** 四类各自报数（`pending`/`noFeedback`/`noCommitTime`/`skew`）且**都不进样本**；没有可用样本判 `insufficient-data`、`tfb=null`（0 分钟反馈是最危险的假绿）；样本 < 3 判 `small-sample`，数值只作趋势、**不进 H**；`--tfb-log` 一条都匹配不到时报错，不许静默成「项目没有 CI 记录」。还有一条实测教训（2026-12-25，本技能自己的仓库）：20 次运行里 12 次 failure，`tfb` 只有 0.88 min——失败比成功结束得早，于是**越红越好看**。所以延迟达标必须与成功率一起报，成功率 < 90% 时输出 `qualityCaveat`/`caveat`：「先修红，再谈延迟」。
 
+**混沌工程（定律 6 的主动抽样）**：`python3 scripts/混沌.py [--json] [--only CHA-003]`。被动统计 `e` 有个结构性漏洞：**没被观测到的故障根本不会进分母**，所以「e 很低」既可能是系统好，也可能是观测面太窄。混沌工程把抽样从「等故障」改成「造故障」：在临时副本里注入真实可能出现的坏状态，看系统给的是**明确失败**，还是「一片正常」。
+
+判定口径只有一条——**坏状态下必须显式失败**。三种表现都判不合格：崩 traceback（读者去改代码而不是恢复数据）、退出 0（等于放行）、报成「未接线 / 还没测量」（把损坏解释成正常状态，最坏）。合格 = 报出 `corrupted` / `corrupt-state` / 非零退出，**且原件字节未变**（注入故障是验证检测，不是制造损坏；每条场景都断言原件不变）。
+
+六个场景就是六条可执行的期望：`CHA-001` 半截 `metrics.json` 不许被 `--write` 覆盖（退 2 + `metrics-corrupted`）；`CHA-002` 写历史必须 tmp + `os.replace` 且 `.bak` = 上一版、无 `.tmp` 残留；`CHA-003` 损坏的 `state.json` 不许让门禁凭空消失（退 3 + `corrupt-state` + `verdict=block`）；`CHA-004` `metrics.json` 损坏要标 `metricsCorrupted=true` 且说明写「损坏」而不是「先跑 `--write`」；`CHA-005` 基线某文件翻转 1 bit，`heal.sh verify` 必须非零并点名该文件（在临时副本上做，`CSIV_SKILL_ROOT` 指过去）；`CHA-006` 损坏时 `--report` 退 2，不许拿空历史编出一份看着正常的周报。本机无 `bash` 时 `CHA-005` 记 `skipped`（不算通过，也不算失败）。
+
+**这一轮实验直接改掉了三处真缺陷**（对照旧行为看差距）：`write_metrics` 原来是直接 `write_text` 覆盖，写盘中途崩溃就留半截 JSON；`load_history` 原来把「解析失败」当「没有历史」返回空 doc，于是下一次 `--write` 把 52 周历史**覆盖成 1 条**——数据丢了还一路绿灯；`度量门.py` 的 `state.json` 损坏读出 `gate_mode=""`，主流程判 `no-gate` **退出 0**，理由写「项目未接线」，闸门就此消失且把人引去接线。现在三处分别为：原子写 + `.bak`、损坏抛 `MetricsCorrupted` 并退 2、损坏判 `corrupt-state` 退 3 且 `verdict=block`（`成熟度.py` 与 `巡检.py` 也同步区分「损坏」与「没接线/没测量」）。教训一句话：**系统最脆的地方常常是自己的证据文件，不是被观测的业务**。
+
 **变更覆盖率 cΔ 的采集口径**：`cΔ` 只认「覆盖的变更语句 ÷ 变更语句」。先出覆盖率报告（Python：`coverage json -o .csiv/coverage.json`；MoonBit：`moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml`；Java/JS 的 cobertura 报告直接可用），再 `python3 scripts/度量.py <项目根> --input 观测.json --derive-c`：脚本自己跑 `git diff -U0`（或用 `--diff` 指定 diff、`--diff-base main..HEAD` 指定区间），只取新增行 ∩ 报告里的语句行。报告里没有的变更文件计入 `unmeasuredLines`，**不当未覆盖**；变更行全是注释时空行/注释不进语句集，分母为 0 就报「无可判定变更语句」，**不许算成 1.0**。Windows 上报告写反斜杠、git 写斜杠，脚本会归一路径（不归一就会出现「一条都对不上」的假阴性）。
 
 **缺陷密度 d 与 MTTR τ 的采集口径**：`d` 只认「台账缺陷数 ÷ 源码千行」——`python3 scripts/度量.py <项目根> --input 观测.json --derive-d [--window-days 30] [--min-severity major]`，分母来自 `git ls-files` 的实际行数、默认排除测试文件（另报 `allLines` 供对照），窗口短于 7 天照实数返回但标 `comparable=false`（口径不可比，不是数据缺失）。`τ` 只认「`at` → `closed_at`」，`--derive-tau` 在没有关闭时间时直接报不可测并给补法，**不许拿「大概两三天」或均值顶替**。两者都要能说清分子分母，否则又是可以随便调的数字。
@@ -286,6 +294,8 @@ $b  = "C:\Program Files\Git\bin\bash.exe"
 - **回归用例必须自备夹具，不许读上一轮遗留的证据**：`scripts/测试与证据/结果.json` 是易变证据、不进包也不入库（`REL-009` 专钉），干净检出时它不存在。v1.28 前 COV/AUD 类用例直接读它，于是本机因为上一轮残留而全绿、CI 每次首跑必红——实测 2026-12-25 公开仓库 20 次运行 12 次 failure。现在这类用例要么用 `_results_fixture()`（本次已跑出的结果）要么用 `_green_results()`（矩阵用例全 PASS 的夹具，专供审计链），并通过 `CSIV_RESULTS_FILE` 指给 `sync_publish.py --mode audit`；`理论覆盖` 也移到整套测试**最后**跑。判断口径：**CI 首跑不绿 = 门禁不存在**，别把它当「外部环境噪声」。
 - **Windows 上 `cd` 不换盘**：cmd.exe 的 `cd "C:\…"` 在 D: 盘上返回 0 却不改当前盘，后续相对路径仍落在原目录。GitHub 的 windows runner 正是 TEMP 在 C:、工作区在 D:，实测一次拖红 12 条（`GATE-*`/`SCA-*`/`CON-001`/`IDE-001`），而本机同盘永远复现不了。所有 `cd X && …` 一律写 `cd /d X && …`（`运行全套测试.py` 的 `_win_cd_fix` 已统一改写，`ENV-003` 钉住）。
 - **退出码不许「没崩就算绿」**：`运行全套测试.py` 一度固定 `return 0`，于是 181/193 也显绿，问题被下一道审计抓到而读者以为回归是好的。现在 `passed == total` 才退 0。同理看任何门禁脚本，先确认它的 exit code 真的是「有没有失败」而不是「有没有跑完」。
+- **「文件损坏」和「文件不存在」必须分开报**：`_read_json` 一类读取器习惯 `except: return None`，于是损坏被当成缺失，补救动作给错（去「接线」而不是「恢复备份」），最坏是 `metrics.json` 被下一次写覆盖、历史静默清空。规矩是：**读取侧对损坏必须显式失败**（`MetricsCorrupted` / `corrupt-state` / 非零退出），只有「不存在」才走「还没做」的分支。`混沌.py` 的 `CHA-001/003/004/006` 钉住这条，`度量.py`/`度量门.py`/`成熟度.py`/`巡检.py` 都已按此改。
+
 ### 8.1 PowerShell 环境（本机 Bash 工具缺位时）
 
 有些运行环境**没有 Bash 工具**（调用即报错），只有 PowerShell，此时按下面姿势执行，别把「工具缺位」误判成「门禁失败」：

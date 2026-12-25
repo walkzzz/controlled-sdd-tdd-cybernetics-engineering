@@ -58,8 +58,28 @@ def _read_json(p: Path) -> Optional[Any]:
         return None
 
 
+def _json_state(p: Path) -> str:
+    """区分「文件不存在」与「文件存在但坏了」。
+
+    2026-12-25 混沌实测：`.csiv/state.json` 被写成半截 JSON 时，`gate_mode` 读出 ""，
+    主流程走 `status=no-gate` 并 **退出 0** —— 门禁凭空消失，而且理由是「项目未接线」，
+    读者会去接线而不是修文件。损坏必须显式化，按「不可测」处理，绝不当「没配置」。
+    """
+    if not p.exists():
+        return "missing"
+    try:
+        json.loads(p.read_text(encoding="utf-8"))
+        return "ok"
+    except (OSError, ValueError):
+        return "corrupt"
+
+
 def latest_metrics(project: Path) -> Dict[str, Any]:
-    doc = _read_json(project / ".csiv" / "metrics.json") or {}
+    p = project / ".csiv" / "metrics.json"
+    if _json_state(p) == "corrupt":
+        return {"H": None, "band": None, "samples": 0, "corrupted": True,
+                "note": "metrics.json 损坏（解析失败）：按不可测处理，不许当成「还没有测量」"}
+    doc = _read_json(p) or {}
     hist = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
     measured = [h for h in hist if h.get("H") is not None]
     if not measured:
@@ -133,6 +153,15 @@ def main(argv: Optional[list] = None) -> int:
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
         return 2
 
+    state_path = project / ".csiv" / "state.json"
+    if args.mode == "auto" and _json_state(state_path) == "corrupt":
+        # 损坏不许降档：block 态的项目如果 state.json 坏了，按 no-gate 放行等于把闸门拆了。
+        print(json.dumps({"status": "corrupt-state", "verdict": "block", "mode": None,
+                          "reason": "state.json 损坏（解析失败）：无法确认门禁档位，按 draft 处理，不放行",
+                          "hint": "修好或删掉 .csiv/state.json 再跑；删之前先确认 gate_mode 原值"},
+                         ensure_ascii=False))
+        return 3
+
     mode = gate_mode(project) if args.mode == "auto" else args.mode
     if not mode:
         print(json.dumps({"status": "no-gate",
@@ -165,7 +194,8 @@ def main(argv: Optional[list] = None) -> int:
 
     result = {"status": "ok", "mode": mode, "verdict": d["verdict"], "reason": d["reason"],
               "H": mat["H"], "band": mat["band"], "samples": mat["samples"],
-              "metricsNote": mat["note"], "maturity": fit or None,
+              "metricsNote": mat["note"], "metricsCorrupted": bool(mat.get("corrupted")),
+              "maturity": fit or None,
               "recorded": not args.no_record}
     if not args.no_record:
         record_hits(project, d["verdict"], mode, d["reason"], False)

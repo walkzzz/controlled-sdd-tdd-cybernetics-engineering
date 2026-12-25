@@ -55,6 +55,7 @@ python scripts/采集.py <项目根> --github-tfb --repo owner/name --write  # �
 python scripts/度量.py <项目根> --input 观测.json --derive-tfb # tfb 从 .csiv/采集-tfb.json 入 S(t)；样本<3 不进 H
 python scripts/隔离.py <项目根> --from .csiv/采集-flaky.json  # 定律 5：隔离候选（默认只读）；--apply 写盘、--check 超期退 3、--total 算隔离率
 python scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q"  # 定律 3 充分性：MS = killed/(killed+survived)，基线红拒答
+python scripts/混沌.py                       # 定律 6 主动抽样：临时副本里注入坏状态，判「不静默/不假绿/可恢复」；--only CHA-003 单跑
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
 python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 落 L1/L2/L3 + .csiv/layers.json 骨架（空槽位为 null）
 python scripts/补字段.py <项目根>                             # 历史台账缺 found_at/closed_at/found_phase？列出缺口；--template 出待填表，--apply 回填
