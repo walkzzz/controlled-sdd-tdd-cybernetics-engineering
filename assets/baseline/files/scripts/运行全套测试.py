@@ -51,20 +51,61 @@ def rec(id, tier, name, ok, evidence=None, severity=None, expected=None, actual=
                     'expected': expected, 'actual': actual, 'evidence': evidence or {}})
     print(f"{RESULTS[-1]['status']} {id} {name}")
 
+def _mini_yaml(text):
+    """【中】不依赖 PyYAML 的最小 frontmatter 解析：支持一层嵌套映射。
+
+    为什么要自己写：ubuntu-latest 上 `import yaml` 直接 ModuleNotFoundError，
+    退回的「按冒号切」解析器把 `metadata:` 解析成空字符串、又把下一行
+    `version: 1.4.23` 当成顶层键，于是 `f['metadata']` 是 str，
+    FMT-003 里 `f.get('metadata', {}).get(...)` 抛
+    AttributeError: 'str' object has no attribute 'get' —— CI 首跑即崩在第一条用例。
+    """
+    root = {}
+    stack = [(-1, root)]
+    for raw in text.splitlines():
+        if not raw.strip() or raw.strip().startswith('#'):
+            continue
+        indent = len(raw) - len(raw.lstrip(' '))
+        line = raw.strip()
+        if ':' not in line:
+            continue
+        k, v = line.split(':', 1)
+        k, v = k.strip(), v.strip()
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+        if v == '':
+            child = {}
+            parent[k] = child
+            stack.append((indent, child))
+        else:
+            parent[k] = v.strip('"\'')
+    return root
+
+
+def _has_yaml():
+    try:
+        import yaml  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def parse_frontmatter_body(text):
+    """【中】解析 frontmatter 正文：有 PyYAML 用它，没有就退回 _mini_yaml。"""
+    try:
+        import yaml
+        data = yaml.safe_load(text)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return _mini_yaml(text)
+
+
 def front(path):
     s = path.read_text(encoding='utf-8')
     assert s.startswith('---\n')
     end = s.index('\n---', 4)
-    try:
-        import yaml
-        return yaml.safe_load(s[4:end])
-    except Exception:
-        d = {}
-        for line in s[4:end].splitlines():
-            if ':' in line:
-                k, v = line.split(':', 1)
-                d[k.strip()] = v.strip()
-        return d
+    return parse_frontmatter_body(s[4:end])
 
 # ---------- 夹具 ----------
 def make_fixture(kind, base, valid=False):
@@ -164,9 +205,49 @@ def test_format():
         expected='name无空格/斜杠', actual=f.get('name'))
     rec('FMT-002', '格式', 'allowed-tools为空格分隔字符串',
         isinstance(f.get('allowed-tools'), str), expected='str', actual=type(f.get('allowed-tools')).__name__)
+    meta = f.get('metadata') if isinstance(f.get('metadata'), dict) else {}
     rec('FMT-003', '格式', '版本≥1.1.0',
-        str(f.get('metadata', {}).get('version', '')).startswith('1.'),
-        actual=f.get('metadata', {}).get('version'))
+        str(meta.get('version', '')).startswith('1.'),
+        {'metadata_type': type(f.get('metadata')).__name__, 'version': meta.get('version'),
+         'has_yaml': _has_yaml()},
+        expected='metadata.version 形如 1.x.y（metadata 必须是映射）',
+        actual=f"type={type(f.get('metadata')).__name__} version={meta.get('version')}")
+    # FMT-005 无 PyYAML 时的退化解析必须仍给出嵌套映射
+    sample = ('name: x\nversion: 1.4.23\ndescription: d\nmetadata:\n'
+              '  version: 1.4.23\n  source: local\nallowed-tools: Read Bash\n')
+    mini = _mini_yaml(sample)
+    rec('FMT-005', '格式', '无 PyYAML 时嵌套 metadata 仍解析为映射（退化解析器单测）',
+        isinstance(mini.get('metadata'), dict)
+        and mini['metadata'].get('version') == '1.4.23'
+        and mini.get('allowed-tools') == 'Read Bash'
+        and mini.get('name') == 'x',
+        {'parsed': mini, 'has_yaml': _has_yaml()},
+        expected='metadata={version:1.4.23, source:local}，顶层键不被下一层覆盖',
+        actual=str(mini.get('metadata')))
+    # FMT-006 端到端：真的把 yaml 屏蔽掉，front() 仍能读出 metadata.version
+    with tempfile.TemporaryDirectory() as d:
+        probe = Path(d) / 'no_yaml.py'
+        probe.write_text(
+            'import importlib.util, sys\n'
+            'from pathlib import Path\n'
+            'class Blocker:\n'
+            '    def find_spec(self, name, path=None, target=None):\n'
+            '        if name == "yaml":\n'
+            '            raise ImportError("yaml blocked for test")\n'
+            '        return None\n'
+            'sys.meta_path.insert(0, Blocker())\n'
+            f'spec = importlib.util.spec_from_file_location("t", {str(SKILL / "scripts/运行全套测试.py")!r})\n'
+            'm = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n'
+            f'f = m.front(Path({str(SKILL / "SKILL.md")!r}))\n'
+            'md = f.get("metadata")\n'
+            'ok = isinstance(md, dict) and str(md.get("version", "")).startswith("1.")\n'
+            'print("NOYAML_OK" if ok else "NOYAML_BAD:" + type(md).__name__)\n'
+            'sys.exit(0 if ok else 1)\n', encoding='utf-8')
+        r = run(f'{PY} {q(probe)}')
+        rec('FMT-006', '格式', '屏蔽 yaml 后 front() 仍返回可用的 metadata 映射（无 PyYAML 环境端到端）',
+            r['exit_code'] == 0 and 'NOYAML_OK' in (r['stdout'] or ''), r,
+            expected='NOYAML_OK（ubuntu runner 无 PyYAML 的真实路径）',
+            actual=(r['stdout'] + r['stderr'])[-160:])
     import re
     body = (SKILL / 'SKILL.md').read_text(encoding='utf-8')
     refs = set(re.findall(r'[`\(]\s*((?:references|assets)/[A-Za-z0-9_./\-]+)', body))
@@ -1026,7 +1107,22 @@ def test_line_endings():
         actual=f"clean={clean_now} detects={detects} fixed={fixed}")
 
 
+def _utf8_stdio():
+    """【中】把 stdout/stderr 固定成 UTF-8。
+
+    Windows runner 的 Python 输出被重定向时按 ANSI 代码页（cp1252/cp437）编码，
+    任何中文 print 都抛 UnicodeEncodeError: 'charmap' codec can't encode …，
+    而本套件的每条结果都以中文名打印 —— GitHub Actions windows job 因此直接崩在第一条。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding='utf-8', errors='replace')
+        except Exception:
+            pass
+
+
 def main():
+    _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
     out.parent.mkdir(parents=True, exist_ok=True)
     before = _tree_hashes()

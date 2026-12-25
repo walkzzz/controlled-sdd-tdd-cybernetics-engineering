@@ -10,6 +10,11 @@ jobs:
   suite:
     name: 回归（${{ matrix.os }} / py${{ matrix.python }}）
     runs-on: ${{ matrix.os }}
+    env:
+      # Windows runner 默认按 ANSI 代码页编码 stdout，中文一 print 就 UnicodeEncodeError。
+      # 脚本内部也会 reconfigure，这里再兜一层，保证 shell 里直接跑 python 也不崩。
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:

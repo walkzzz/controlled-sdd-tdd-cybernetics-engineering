@@ -43,7 +43,20 @@ def has_crlf(p: Path) -> bool:
     return b"\r\n" in p.read_bytes()
 
 
+def _utf8_stdio() -> None:
+    """【中】Windows 上输出被重定向时默认按 ANSI 代码页编码，中文 print 会抛
+    UnicodeEncodeError: 'charmap' codec can't encode —— GitHub Actions 的
+    windows-latest 就是这样在「换行一致」这一步崩的（不是检测逻辑错）。"""
+    import sys as _sys
+    for stream in (_sys.stdout, _sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str]) -> int:
+    _utf8_stdio()
     fix = "--fix" in argv
     check = "--check" in argv or not fix
     bad = [p for p in text_files() if has_crlf(p)]
