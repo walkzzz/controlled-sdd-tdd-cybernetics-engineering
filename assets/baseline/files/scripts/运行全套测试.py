@@ -1000,6 +1000,32 @@ def test_pack_hygiene_meta():
                    f"fp={n} zip={len(names)} tracked_meta={len(meta_tracked)}")
 
 
+def test_line_endings():
+    """LIN-001：全树文本必须 LF，且检查器真的会报 CRLF。
+
+    基线哈希按磁盘字节计算（见 换行归一.py 头注释）：本机 CRLF + CI 检出 LF
+    ＝ 同一内容两套哈希，CI 上表现为「代码没动却全量漂移」。
+    只验证「当前是干净的」不够——检查器写成永远返回 0 也能过，
+    所以再造一个含 CRLF 的临时技能根，要求它必须报 3。
+    """
+    r = run(f"{PY} {q(SKILL / 'scripts/换行归一.py')} --check")
+    clean_now = r['exit_code'] == 0
+    with tempfile.TemporaryDirectory() as d:
+        fake = Path(d) / 'sk'
+        (fake / 'scripts').mkdir(parents=True)
+        shutil.copyfile(SKILL / 'scripts/换行归一.py', fake / 'scripts/换行归一.py')
+        (fake / 'SKILL.md').write_bytes(b'---\r\nname: x\r\n---\r\n')
+        r2 = run(f"{PY} {q(fake / 'scripts/换行归一.py')} --check")
+        detects = r2['exit_code'] == 3 and 'SKILL.md' in (r2['stdout'] or '')
+        r3 = run(f"{PY} {q(fake / 'scripts/换行归一.py')} --fix")
+        fixed = r3['exit_code'] == 0 and b'\r\n' not in (fake / 'SKILL.md').read_bytes()
+    rec('LIN-001', '格式', '全树文本为 LF；检查器对 CRLF 报 3，--fix 能就地修好',
+        clean_now and detects and fixed,
+        {'check_rc': r['exit_code'], 'crlf_rc': r2['exit_code'], 'fix_rc': r3['exit_code']},
+        expected='本树 check=0；含 CRLF 的临时树 check=3 且 --fix 后无 CRLF',
+        actual=f"clean={clean_now} detects={detects} fixed={fixed}")
+
+
 def main():
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1010,6 +1036,7 @@ def main():
     test_release_audit()
     test_pack_hygiene()
     test_pack_hygiene_meta()
+    test_line_endings()
     test_retro_close()
     test_exit_contract()
     bases = test_scale(); test_state_machine(); test_concurrency(bases); test_compat_ci()

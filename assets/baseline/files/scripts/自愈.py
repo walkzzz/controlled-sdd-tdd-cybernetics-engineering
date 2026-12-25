@@ -252,7 +252,11 @@ def cmd_snapshot(force: bool) -> int:
         shutil.copyfile(ROOT / rel, dst)
         manifest["files"][rel] = new[rel]
     MANIFEST.parent.mkdir(parents=True, exist_ok=True)
-    MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # newline="\n" 不是洁癖：Windows 上 text 模式会把 \n 写成 CRLF，
+    # 于是 MANIFEST.json 在 Windows 是 CRLF、在 Linux/CI 是 LF，
+    # `换行归一.py --check` 在 CI 里必然报它，且 diff 噪声掩盖真实改动。
+    MANIFEST.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8", newline="\n")
     print(f"自愈: 基线已重建，覆盖 {len(manifest['files'])} 个文件 -> {MANIFEST}")
     return 0
 

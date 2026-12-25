@@ -1,7 +1,5 @@
 # 统一换行：本技能的基线哈希按 LF 计算，Windows runner 若按 CRLF 检出，
 # heal.sh verify 会全量判为 drift（Git Bash 还可能直接报 $'\r' 错误）。
-* text=auto
-*.sh text eol=lf
-*.py text eol=lf
-*.md text eol=lf
-*.json text eol=lf
+# 必须是「全部文本 eol=lf」，只写 *.sh/*.py 不够——.yml/.md 漏掉时，
+# Windows 检出仍会给 CRLF，基线里对应文件必然对不上。
+* text=auto eol=lf
