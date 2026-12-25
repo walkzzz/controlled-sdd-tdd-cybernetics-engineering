@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.21
+  version: 1.4.22
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.21
+version: 1.4.22
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -193,3 +193,15 @@ $b  = "C:\Program Files\Git\bin\bash.exe"
 1. **破坏性动作只在副本上做**——删文件、写坏 JSON、`restore`、`snapshot` 的验证都在 `tempfile` 副本里进行（`运行全套测试.py` 已全部改造，`ISO-001` 整轮不变量守此约束）。可以在测试里破坏东西，但只能破坏测试自己的东西。
 2. **本体出现变化时先问是不是别人干的**：看同级项目里的 `.csiv/` 目录 mtime、`references/经验库.md` 末尾时间戳；再等几秒复检一次，能自己复原的多半是并发会话，一直坏下去才是自己的污染。
 3. **改完立刻 `heal.sh snapshot --force` 再 `verify`**，把「被别人的 restore 回退」的窗口压到最短；发布前也先 snapshot，避免把旧基线打进包。
+
+### 8.3 仓库与分发（GitHub + SkillHub 双轨）
+
+- **源码仓库（公开）**：<https://github.com/walkzzz/controlled-sdd-tdd-cybernetics-engineering>。
+  用 git 管理技能本体的历史；问题反馈与改进建议走该仓库 Issues。
+- **分发（SkillHub）**：`skillhub install controlled-sdd-tdd-cybernetics-engineering --namespace user_c9c99682`。
+- **两条轨道不自动同步**：git 提交 ≠ SkillHub 发布。每轮改动须两步都做，且各自留证：
+  `git push` 之后跑 `sync_publish.py --mode publish`，再用 `--mode audit` 自证回执。
+- **技能目录纳入 git 的副作用（已修，勿回退）**：`.git/`、`.gitignore`、`.gitattributes` 必须被
+  `pkg_excluded()` 判为不进包，否则发布包会带上整个 git 对象库（实测 66 → 137 文件、
+  457,213 → 611,205 B），且每次 commit 都会改写 `contentFingerprint`，
+  让 `no-content-change` 判据失效。`PKG-001` / `PKG-002` 钉住此约束。

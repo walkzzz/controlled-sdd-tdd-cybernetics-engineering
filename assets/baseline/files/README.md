@@ -24,3 +24,16 @@ python scripts/sync_publish.py --mode audit
 
 - `scripts/测试与证据/结果.json` 是每次回归重写的产物，已在 `.gitignore` 中排除。
 - 发布包同样排除 `.git/`、测试证据与仓库元数据，保证「包内内容」= 「技能内容」。
+
+## 安装
+
+```bash
+skillhub install controlled-sdd-tdd-cybernetics-engineering --namespace user_c9c99682
+```
+
+## 两条轨道
+
+- 源码与历史：本仓库（`git push`）。
+- 分发：SkillHub 上的同名技能（`sync_publish.py --mode publish`）。
+两者**不自动同步**：每轮改动须先提交推送，再发布，最后用 `--mode audit` 自证回执。
+问题与改进建议走本仓库 Issues。

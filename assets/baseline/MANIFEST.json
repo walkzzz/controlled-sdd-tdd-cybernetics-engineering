@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-25T03:41:42Z",
+  "generated": "2026-12-25T03:56:40Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -10,7 +10,7 @@
     "assets/接口契约.md": "74bbfbcba13d3fcab0b44d53147511f50c456e38cf61afcdd14e13e7593a6a48",
     "assets/验证矩阵.md": "b2789caa936cba163d83a9481dc9c5fb837346724cb73d3c1de29deca86f2e9e",
     "evals/adversarial-cases.md": "2c6f8924ca1aa1837873032b0d842e623ccab6b2eea0e2c25202cdcc384681a4",
-    "README.md": "f229d69042875c75c4d13982def98e99c48f7a9b01a9e6dce785c102410f97b6",
+    "README.md": "036c70ba1b9c7cb0d0bd9953ae7f4abf88b7998ff97b5eea700f3eb75a258f1a",
     "references/evidence-and-commands.md": "a8a752bd2fc6bcbde805ad50f21437702c4dafc880658ddf54ea054d71517660",
     "references/maturity-and-evals.md": "19b111f196a2d1b0ca5e1c1ecede6bb9b86d78fe0f9b96b7db242bf0756cd5d8",
     "references/security-boundaries.md": "c70df5ec6f76514efc41ca73a8b32ecca34b3d99ff79acf0675f6e0d921aba08",
@@ -33,7 +33,7 @@
     "scripts/自我迭代.py": "57b4133c872af34cddfa2981c59338c343c75d8b4b11ab1b22e5de19aac17a82",
     "scripts/记录问题.py": "c25de8f072c735a2aa9cfebd4555f6d13cf5fbc1fd7d05ed39d096a0712e3b76",
     "scripts/运行全套测试.py": "c0979aea0120b98a2e14609f1a0524873035024e5538c599ca4fd6e02bd39fd0",
-    "SKILL.md": "a26ab22e715f7bffc00212dfecab801a0448227f1d02bba3890372c204d3f415",
-    "变更记录.md": "59c14fddb13cc273e32fe48b975bdb83385bfbc2c469506b84e2911ab745f210"
+    "SKILL.md": "6e036d9b8e711543ac67424a1f711c8d469b9262eadd5b901b588c342db41217",
+    "变更记录.md": "a9af9dcc4ecfc337da9d92d3a9c1beba78f2f0b19e4b7e04ecd4134b8eb1699b"
   }
 }
