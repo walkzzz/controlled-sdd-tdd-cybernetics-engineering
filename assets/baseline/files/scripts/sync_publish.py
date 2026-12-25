@@ -608,6 +608,34 @@ def stage_and_pack(skill_root: Path, out_zip: Path) -> Tuple[bool, Dict[str, Any
                       "contentBytes": total, "zipBytes": out_zip.stat().st_size}
 
 
+def reconcile_retry_collision(res: Dict[str, Any], v_s: str, version: Tuple[int, int, int],
+                              attempt_meta: Dict[str, Any], text: str) -> Dict[str, Any]:
+    """【中】识别「假失败」：前一次网络断，重试撞 409，而远端其实已是目标版本。
+
+    WiFi 掉在「服务端已收下、客户端没收到响应」那一秒就会这样。若当成发布失败去升号重发，
+    凭空多一个空转版本，把「到底发过什么」搅浑。故以远端版本为裁决：等于目标版本 → 已上传。
+    单独成函数是为了能直接测这条判断，不必跑完 doctor/回归/打包整条门禁链。
+    """
+    if res.get("failure_kind") != "deterministic":
+        return res
+    kinds = [a.get("kind") for a in (attempt_meta.get("attempts") or [])]
+    if "retryable" not in kinds:
+        return res
+    if attempt_meta.get("code") not in ("409", "VERSION_EXISTS") and "VERSION_EXISTS" not in text:
+        return res
+    rv, _how = remote_version()
+    if rv != version:
+        return res
+    res["status"] = "published-unconfirmed"
+    res["remote_index"] = ver_str(rv)
+    res["hint"] = ("包很可能已上传成功，只是回执没取到 versionId：不要改号重发，"
+                   "用 --mode audit 与 skillhub install --force 逐文件核对内容")
+    res["reason"] = ("第 %d 次尝试网络失败、随后撞 409 VERSION_EXISTS，且远端已是 %s："
+                     "这是「上传成功但响应丢失」，不是发布失败"
+                     % (kinds.index("retryable") + 1, v_s))
+    return res
+
+
 def do_publish(skill_root: Path, project_root: Path, version: Tuple[int, int, int],
                dry_run: bool, skip_suite: bool) -> Dict[str, Any]:
     """【中】发布门禁链：doctor → 基线重建 → verify/integrity → 回归 → dry-run → 发布 → 远端复核。
@@ -681,13 +709,16 @@ def do_publish(skill_root: Path, project_root: Path, version: Tuple[int, int, in
     if rc != 0:
         kind = attempt_meta.get("kind", "unknown")
         # 确定性拒绝不要再试：把「该改什么」直接写成 hint，而不是让人从 detail 里猜。
-        return {"action": "publish", "status": "failed",
-                "reason": "skillhub publish 失败（%s，共 %d 次尝试）"
-                          % (kind, len(attempt_meta.get("attempts") or [])),
-                "failure_kind": kind, "failure_code": attempt_meta.get("code"),
-                "retryable": kind == "retryable", "hint": attempt_meta.get("hint"),
-                "attempts": attempt_meta.get("attempts"),
-                "detail": (out + err)[-1200:], "zip": str(out_zip), "gates": gates}
+        res = {"action": "publish", "status": "failed",
+               "reason": "skillhub publish 失败（%s，共 %d 次尝试）"
+                         % (kind, len(attempt_meta.get("attempts") or [])),
+               "failure_kind": kind, "failure_code": attempt_meta.get("code"),
+               "retryable": kind == "retryable", "hint": attempt_meta.get("hint"),
+               "attempts": attempt_meta.get("attempts"),
+               "detail": (out + err)[-1200:], "zip": str(out_zip), "gates": gates}
+        # 假失败：前一次尝试网络断了，但平台那边其实已经收下；重试才撞到 409 VERSION_EXISTS。
+        # 这时若直接报 failed 并升号重发，就会造出一个空转版本，把「发没发过」搅浑。
+        return reconcile_retry_collision(res, v_s, version, attempt_meta, out + err)
     published = None
     for line in out.splitlines():
         if line.strip().startswith("{"):

@@ -1329,6 +1329,44 @@ def test_publish_failure_classes():
         actual=f"400={no_retry_400} bounded={bounded} recover={recovers}")
 
 
+def test_publish_false_failure():
+    """PUB-005：网络断在响应上 + 重试撞 409，且远端已是目标版本 → 必须判「已上传、回执缺失」。
+
+    真实场景：WiFi 掉在「服务端已收下、客户端没收到响应」的那一秒。重试同一版本号会被平台
+    409 VERSION_EXISTS 拒掉，若把它当发布失败去升号重发，就会凭空造一个空转版本，
+    把「到底发过什么」搅浑。所以这里要以远端版本为准，把结论说成 published-unconfirmed。
+    """
+    spec = importlib.util.spec_from_file_location("csiv_sp_ff", SKILL / 'scripts/sync_publish.py')
+    sp = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sp)
+    real_remote = sp.remote_version
+    meta = {'attempts': [{'try': 1, 'rc': 1, 'kind': 'retryable', 'code': 'network'},
+                         {'try': 2, 'rc': 1, 'kind': 'deterministic', 'code': '409'}],
+            'kind': 'deterministic', 'code': '409'}
+    failed = {'status': 'failed', 'failure_kind': 'deterministic', 'failure_code': '409'}
+    try:
+        sp.remote_version = lambda: ((1, 4, 32), 'stub')
+        r1 = sp.reconcile_retry_collision(dict(failed), '1.4.32', (1, 4, 32), meta,
+                                         '{"status": 409, "error": "VERSION_EXISTS"}')
+        sp.remote_version = lambda: ((1, 4, 31), 'stub')
+        r2 = sp.reconcile_retry_collision(dict(failed), '1.4.32', (1, 4, 32), meta,
+                                         '{"status": 409, "error": "VERSION_EXISTS"}')
+        one_shot = sp.reconcile_retry_collision(
+            dict(failed), '1.4.32', (1, 4, 32),
+            {'attempts': [{'try': 1, 'rc': 1, 'kind': 'deterministic', 'code': '409'}],
+             'kind': 'deterministic', 'code': '409'},
+            '{"status": 409}')
+    finally:
+        sp.remote_version = real_remote
+    rec('PUB-005', '发布', '重试撞 409 且远端已是目标版本 -> 判已上传而非失败',
+        r1['status'] == 'published-unconfirmed' and '不要改号重发' in r1.get('hint', '')
+        and r2['status'] == 'failed' and one_shot['status'] == 'failed',
+        {'remote_matches': r1['status'], 'remote_other': r2['status'],
+         'no_prior_retry': one_shot['status']},
+        expected='远端==1.4.32 -> published-unconfirmed；否则/无重试史 -> failed',
+        actual=f"{r1['status']}/{r2['status']}/{one_shot['status']}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1342,6 +1380,7 @@ def main():
     test_pack_hygiene_meta()
     test_remote_fallback()
     test_publish_failure_classes()
+    test_publish_false_failure()
     test_license_terms()
     test_line_endings()
     test_retro_close()
