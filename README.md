@@ -35,6 +35,14 @@ python scripts/运行全套测试.py
 python scripts/sync_publish.py --mode audit
 ```
 
+理论闭环的两条命令（L2 观测 → L3 决策）：
+
+```bash
+python scripts/度量.py <项目根> --input 观测.json --write   # 算 H 并留档，缺数据报 insufficient-data
+python scripts/成熟度.py <项目根>                            # 定级 M1-M5 并判门禁适配（定律 4）
+bash scripts/gate.sh M <项目根>                              # 有 gate_mode 时自动过 度量门.py
+```
+
 ## 持续集成
 
 `.github/workflows/ci.yml` 在 `ubuntu-latest` 与 `windows-latest` 各跑一次完整流程

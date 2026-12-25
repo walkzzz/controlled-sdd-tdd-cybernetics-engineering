@@ -66,4 +66,17 @@ PY' ;;
     req "C档故障演练证据存在" nonempty_file 故障演练证据.md ;;
   *) echo "未知档位 $TIER（必须通过S|M|L|C显式选档）"; exit 2 ;;
 esac
+# v1.6.0：L2 观测接 L3 决策。项目在 .csiv/state.json 写了 gate_mode 才生效——
+# 没接线就跳过，门禁不替项目决定强度（那是定律 4 的事，由 成熟度.py 判）。
+if [ -f .csiv/state.json ] && grep -q '"gate_mode"' .csiv/state.json 2>/dev/null; then
+  echo "-- 度量门（L2 预警线 -> L3 判定）"
+  "$PY" "$SD/度量门.py" "$(pwd)"
+  mg=$?
+  case "$mg" in
+    0) echo "   ok" ;;
+    3) echo "   BLOCKED：H 低于预警线，block 态拒绝放行"; fail=1 ;;
+    4) echo "   REFUSED：定律 4 门禁强度超过成熟度，先降为告警态"; fail=1 ;;
+    *) echo "   FAIL：度量门执行错误 exit=$mg"; fail=1 ;;
+  esac
+fi
 if [ "$fail" = 0 ]; then echo "GATE PASS"; exit 0; else echo "GATE FAIL"; exit 1; fi

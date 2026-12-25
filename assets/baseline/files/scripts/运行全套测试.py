@@ -1642,6 +1642,103 @@ def test_maturity_gate_fit():
         expected='alarm + declared', actual=f"{c['gate_strength']}/{c['layers']['L3'].get('source')}")
 
 
+def _m4_project(proj: Path, H: float = 0.05, mode: str = "block") -> None:
+    """造一个四层齐全（M4）的项目，用来测「适配的前提下门禁真的拦不拦」。"""
+    (proj / 'docs').mkdir(parents=True, exist_ok=True)
+    (proj / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n- tfb ≤ 10 分钟\n",
+                                              encoding='utf-8', newline='\n')
+    _wj(proj / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+        {"at": "2026-12-18T00:00:00Z", "H": 0.19}, {"at": "2026-12-25T00:00:00Z", "H": H}]})
+    _wj(proj / '.csiv' / 'state.json', {"gate_mode": mode, "gate_hits": {"blocked": 1, "false": 0}})
+    _wj(proj / '.csiv' / 'issues.json', {"issues": [
+        {"id": "A", "status": "closed", "resolution": "新增 2 条回归用例"}]})
+
+
+def test_metrics_gate():
+    """MET-005..008：L2 观测必须真的接到 L3 决策上，否则系统停在 M2。
+
+    这一组钉住「算出来的数有没有人用」：H 低于预警线时 block 态必须拦、alarm 态只告警、
+    成熟度不够时不许上 block（定律 4 退出 4）、gate.sh 必须消费它并让整体门禁失败。
+    """
+    mg = SKILL / 'scripts' / '度量门.py'
+    dec = _load_script('度量门.py').decide
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _m4_project(p, H=0.05, mode='block')
+        r = run(f'{PY} {q(mg)} {q(p)}')
+        st = json.loads((p / '.csiv' / 'state.json').read_text(encoding='utf-8'))
+    rec('MET-005', '度量门', 'block 态遇 H=0.05 必须退出 3，并把拦截计数写回 state.json',
+        r['exit_code'] == 3 and '"verdict": "block"' in r['stdout'] and st['gate_hits']['blocked'] == 2,
+        {'exit': r['exit_code'], 'stdout': r['stdout'][-260:], 'hits': st['gate_hits']},
+        expected='exit 3 / blocked 递增', actual=f"exit={r['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'docs').mkdir(parents=True)
+        (p / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "block"})
+        r = run(f'{PY} {q(mg)} {q(p)}')
+        st = json.loads((p / '.csiv' / 'state.json').read_text(encoding='utf-8'))
+    rec('MET-006', '度量门', '定律 4：M2 项目要上 block 时拒绝执行（退出 4），不静默放行',
+        r['exit_code'] == 4 and 'refused-by-maturity' in r['stdout']
+        and st['gate_hits']['refused_block'] == 1,
+        {'exit': r['exit_code'], 'stdout': r['stdout'][-260:]},
+        expected='exit 4 / refused_block=1', actual=f"exit={r['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); _m4_project(p, H=0.05, mode='alarm')
+        r = run(f'{PY} {q(mg)} {q(p)}')
+        st = json.loads((p / '.csiv' / 'state.json').read_text(encoding='utf-8'))
+    with tempfile.TemporaryDirectory() as d:
+        p2 = Path(d); _m4_project(p2, H=0.30, mode='alarm')
+        (p2 / '.csiv' / 'metrics.json').write_text('{"schema": 1, "history": []}',
+                                                   encoding='utf-8', newline='\n')
+        r2 = run(f'{PY} {q(mg)} {q(p2)}')
+    rec('MET-007', '度量门', 'alarm 态只告警不拦；H 不可测时按未通过处理（不放行也不沉默）',
+        r['exit_code'] == 0 and '"verdict": "alarm"' in r['stdout']
+        and st['gate_hits']['alarmed'] == 1
+        and r2['exit_code'] == 0 and '不可测' in r2['stdout']
+        and dec(None, 'block')['verdict'] == 'block' and dec(0.2, 'block')['verdict'] == 'pass',
+        {'alarm_exit': r['exit_code'], 'alarmed': st['gate_hits']['alarmed'],
+         'nodata_block': dec(None, 'block'), 'h02_block': dec(0.2, 'block')},
+        expected='alarm->0；无数据 block->拦截；H=0.2 block->放行',
+        actual=f"alarm={r['exit_code']} nodata={dec(None, 'block')['verdict']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d); make_fixture('S', p, valid=True); _m4_project(p, H=0.05, mode='block')
+        r = run(f"cd {q(p)} && bash {q(SKILL/'scripts/gate.sh')} S .")
+    rec('MET-008', '度量门', 'gate.sh 已消费度量门：H 预警时阻断态让整条门禁 FAIL',
+        r['exit_code'] == 1 and 'BLOCKED' in r['stdout'],
+        {'exit': r['exit_code'], 'stdout': r['stdout'][-400:]},
+        expected='exit 1 / 输出含 BLOCKED', actual=f"exit={r['exit_code']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        (p / '.csiv' / 'issues.jsonl').write_text(
+            json.dumps({"summary": "边界条件漏测", "detail": "空数组输入崩溃"}, ensure_ascii=False) + "\n",
+            encoding='utf-8', newline='\n')
+        close = SKILL / 'scripts' / '关闭问题.py'
+        strict = run(f'{PY} {q(close)} {q(p)} --match 边界 {"--resolution"} "改了代码" --strict')
+        kept = (p / '.csiv' / 'issues.jsonl').read_text(encoding='utf-8')
+        good = run(f'{PY} {q(close)} {q(p)} --match 边界 {"--resolution"} "补 2 条边界用例并加门禁检查" --strict')
+    with tempfile.TemporaryDirectory() as d:
+        p2 = Path(d)
+        (p2 / '.csiv').mkdir(parents=True)
+        (p2 / '.csiv' / 'issues.jsonl').write_text(
+            json.dumps({"summary": "边界条件漏测", "detail": "空数组输入崩溃"}, ensure_ascii=False) + "\n",
+            encoding='utf-8', newline='\n')
+        loose = run(f'{PY} {q(close)} {q(p2)} --match 边界 {"--resolution"} "改了代码"')
+    rec('CLS-004', '复盘', '定律 7：处置说明无沉淀时 --strict 拒绝关闭，补上用例后放行',
+        strict['exit_code'] == 3 and '"status": "closed"' not in kept
+        and good['exit_code'] == 0
+        and loose['exit_code'] == 0 and 'WARN' in loose['stderr'],
+        {'strict': strict['exit_code'], 'strict_stderr': strict['stderr'][-160:],
+         'good': good['exit_code'], 'loose': loose['exit_code'],
+         'loose_stderr': loose['stderr'][-160:]},
+        expected='strict->3 且台账未改；补沉淀->0；非 strict 仅 WARN->0',
+        actual=f"{strict['exit_code']}/{good['exit_code']}/{loose['exit_code']}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1662,6 +1759,7 @@ def main():
     test_version_claim()
     test_metrics_theory()
     test_maturity_gate_fit()
+    test_metrics_gate()
     test_license_terms()
     test_line_endings()
     test_retro_close()

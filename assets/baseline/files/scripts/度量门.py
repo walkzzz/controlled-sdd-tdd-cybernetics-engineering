@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""度量门：把 L2 观测接到 L3 决策上，让定律 4 从「建议」变成「拒绝执行」。
+
+为什么需要它：`度量.py` 算得出 H，`成熟度.py` 判得出适配，但 `gate.sh` 两者都不读。
+观测层再准，只要决策层不消费它，系统就停在 M2——理论第 3 章说的「结构倒挂」：
+标准写着、数字算着、门禁照旧放行，三条线互不相交。
+
+本脚本做三件事：
+1. **消费观测**：读 `.csiv/metrics.json` 最新 H，按 `gate_mode` 决定告警还是拦截。
+2. **执行定律 4**：请求 `block`（高强度）但成熟度适配不是「有效」时，**拒绝上强度**并退出 4。
+   门禁强度超成熟度必被绕过；让它先跑两周告警、攒够证据，比挂一条没人看的红规则强。
+3. **回流观测**：把命中/拦截/误报计数写回 `.csiv/state.json` 的 `gate_hits`，
+   让 `成熟度.py` 的 L3 有拦截统计可查（否则「命中率无法评估」永远挂在缺口里）。
+
+缺数据不放行：H 为 null（`insufficient-data`）时，`block` 态一律拦截——
+A1 说的是不可观测即不可控，观测不到就当没通过，不能用「没测」换「通过」。
+
+用法：
+    python3 scripts/度量门.py <项目根>                 # 按 state.json 的 gate_mode 判定
+    python3 scripts/度量门.py <项目根> --mode alarm     # 强制告警态（观察期）
+    python3 scripts/度量门.py <项目根> --mode block --strict-fit
+    python3 scripts/度量门.py <项目根> --no-record      # 不改 state.json（试算）
+退出码：0 放行；3 拦截（block 命中）；4 定律 4 拒绝上强度；2 参数/项目错误。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+BAND_WATCH = 0.10
+
+
+def _utf8_stdio() -> None:
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+def _load(name: str):
+    import importlib.util
+    p = Path(__file__).with_name(name)
+    spec = importlib.util.spec_from_file_location("csiv_mg_" + name.replace(".py", ""), p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _read_json(p: Path) -> Optional[Any]:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def latest_metrics(project: Path) -> Dict[str, Any]:
+    doc = _read_json(project / ".csiv" / "metrics.json") or {}
+    hist = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
+    measured = [h for h in hist if h.get("H") is not None]
+    if not measured:
+        return {"H": None, "band": None, "samples": 0,
+                "note": "metrics.json 里没有 H 非 null 的测量（先跑 度量.py --write）"}
+    cur = measured[-1]
+    return {"H": cur.get("H"), "band": cur.get("band"), "samples": len(measured),
+            "at": cur.get("at"), "week": cur.get("week"), "note": ""}
+
+
+def gate_mode(project: Path) -> str:
+    st = _read_json(project / ".csiv" / "state.json") or {}
+    mode = str((st or {}).get("gate_mode") or "").lower()
+    return mode if mode in ("alarm", "block") else ""
+
+
+def decide(H: Optional[float], mode: str) -> Dict[str, Any]:
+    """纯函数：给 H 与门禁模式，判放行还是拦截。分开写是为了能被用例直接测。"""
+    if H is None:
+        return {"verdict": "block" if mode == "block" else "alarm",
+                "reason": "H 不可测（insufficient-data）：观测不到不等于通过，block 态按未通过处理"}
+    if H < BAND_WATCH:
+        return {"verdict": "block" if mode == "block" else "alarm",
+                "reason": "H=%.4f < %.2f 预警线" % (H, BAND_WATCH)}
+    return {"verdict": "pass", "reason": "H=%.4f ≥ %.2f" % (H, BAND_WATCH)}
+
+
+def record_hits(project: Path, verdict: str, mode: str, reason: str, refused: bool) -> None:
+    p = project / ".csiv" / "state.json"
+    st = _read_json(p)
+    if not isinstance(st, dict):
+        st = {}
+    hits = st.get("gate_hits")
+    if not isinstance(hits, dict):
+        hits = {"blocked": 0, "alarmed": 0, "passed": 0, "refused_block": 0}
+    for k in ("blocked", "alarmed", "passed", "refused_block"):
+        hits.setdefault(k, 0)
+    if refused:
+        hits["refused_block"] += 1
+    elif verdict == "block":
+        hits["blocked"] += 1
+    elif verdict == "alarm":
+        hits["alarmed"] += 1
+    else:
+        hits["passed"] += 1
+    st["gate_hits"] = hits
+    st["gate_mode"] = mode or st.get("gate_mode")
+    st["last_gate"] = {"at": _now(), "verdict": verdict, "mode": mode, "reason": reason}
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(st, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+
+
+def _now() -> str:
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def main(argv: Optional[list] = None) -> int:
+    _utf8_stdio()
+    ap = argparse.ArgumentParser(description="度量门：L2 观测接 L3 决策，并执行定律 4")
+    ap.add_argument("project")
+    ap.add_argument("--mode", choices=("auto", "alarm", "block"), default="auto",
+                    help="auto=读 .csiv/state.json 的 gate_mode；显式指定则覆盖")
+    ap.add_argument("--strict-fit", action="store_true",
+                    help="定律 4 硬校验：block 前必须 成熟度.gate_fit=有效，否则退出 4")
+    ap.add_argument("--no-record", action="store_true", help="不写回 state.json（试算）")
+    args = ap.parse_args(argv)
+
+    project = Path(args.project).resolve()
+    if not project.is_dir():
+        print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
+        return 2
+
+    mode = gate_mode(project) if args.mode == "auto" else args.mode
+    if not mode:
+        print(json.dumps({"status": "no-gate",
+                          "reason": "项目未接线门禁：.csiv/state.json 没有 gate_mode，或 --mode 未指定",
+                          "hint": "先在 state.json 写 {\"gate_mode\": \"alarm\"}，跑两周告警再考虑 block"},
+                         ensure_ascii=False))
+        return 0
+
+    mat = latest_metrics(project)
+    d = decide(mat["H"], mode)
+
+    fit: Dict[str, Any] = {}
+    if args.strict_fit or mode == "block":
+        mo = _load("成熟度.py")
+        a = mo.assess(project)
+        fit = {"level": a["level"], "gate_fit": a["gate_fit"]}
+        if mode == "block" and a["gate_fit"] != "有效":
+            out = {"status": "refused-by-maturity", "mode": mode, "H": mat["H"],
+                   "level": a["level"], "gate_fit": a["gate_fit"],
+                   "reason": "定律 4：门禁强度超过成熟度必被绕过（%s 上 block = %s）"
+                             % (a["level"], a["gate_fit"]),
+                   "nextStep": "先按告警态跑，命中率 ≥ 50%% 且误报 ≤ 20%% 再升阻断；缺口：%s"
+                               % ("；".join(g["note"] for g in a["gaps"]) or "见 成熟度.py")}
+            if not args.no_record:
+                record_hits(project, "refused", mode, str(out["reason"]), True)
+            print(json.dumps(out, ensure_ascii=False))
+            return 4
+
+    result = {"status": "ok", "mode": mode, "verdict": d["verdict"], "reason": d["reason"],
+              "H": mat["H"], "band": mat["band"], "samples": mat["samples"],
+              "metricsNote": mat["note"], "maturity": fit or None,
+              "recorded": not args.no_record}
+    if not args.no_record:
+        record_hits(project, d["verdict"], mode, d["reason"], False)
+    print(json.dumps(result, ensure_ascii=False))
+    if d["verdict"] == "block":
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -34,6 +34,16 @@ def utc():
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def asseted(resolution: str) -> bool:
+    """定律 7 闭环增值：处置说明必须落到用例/规则/门禁/阈值，否则这次修复不产生能力。
+
+    只修代码、不沉淀，下一次同样的缺陷还会以另一种形式回来——这就是「白修」。
+    默认只提醒（不挡历史台账），`--strict` 时拒绝关闭。
+    """
+    import re
+    return bool(re.search(r"用例|回归|规则|门禁|阈值|检查器", resolution or ""))
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("project")
@@ -41,6 +51,8 @@ def main():
     ap.add_argument("--match", action="append", default=[])
     ap.add_argument("--resolution", required=False, default="")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--strict", action="store_true",
+                    help="处置说明未沉淀为用例/规则时拒绝关闭（定律 7）")
     a = ap.parse_args()
     if not a.ids and not a.match:
         print("用法: 关闭问题.py <项目根> <ID...> | --match 关键词 [--resolution 说明]", file=sys.stderr)
@@ -93,7 +105,16 @@ def main():
         if retro.norm(o, "issues.jsonl")["id"] in hits and str(o.get("status", "")).lower() != "closed":
             freshly += 1
     print(json.dumps({"matched": hits, "closed_now": freshly, "already_closed": already,
+                      "assetSink": asseted(a.resolution), "strict": a.strict,
                       "dry_run": a.dry_run}, ensure_ascii=False))
+    if freshly and not asseted(a.resolution):
+        msg = ("WARN 处置说明未落到用例/规则/门禁/阈值（定律 7）：只修代码 = 白修，"
+               "下次同类缺陷会换个样子回来。")
+        if a.strict:
+            print("CLOSE REFUSED " + msg + " 补 --resolution 里的沉淀项后再关，或去掉 --strict 显式接受。",
+                  file=sys.stderr)
+            return 3
+        print(msg, file=sys.stderr)
     if a.dry_run:
         return 0
     jl.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
