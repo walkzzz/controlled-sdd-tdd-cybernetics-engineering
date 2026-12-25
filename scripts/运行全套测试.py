@@ -1948,6 +1948,45 @@ def test_loop_dynamics():
         expected='exit 3 / 门禁虚设嫌疑', actual=str(r['exit_code']))
 
 
+def test_escape_rate():
+    """DER-001/002：逃逸率只能从显式「发现阶段」推，不能拿流程阶段顶替。
+
+    台账里的 stage 是 INIT/VERIFY/RELEASE 这类流程阶段。拿 RELEASE 当「上线后发现」，
+    能凭空算出一个漂亮的 e —— 这正是理论 §11.4 说的口径窜改。两条用例分别钉住
+    「有 found_at 才算」「没 found_at 就报不可测」。
+    """
+    me = _load_script('度量.py')
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "status": "closed", "resolution": "补 2 条用例", "found_at": "post-release"},
+            {"id": "B", "status": "open", "found_at": "pre-release"},
+            {"id": "C", "status": "closed", "resolution": "改代码", "found_at": "pre-release"},
+            {"id": "D", "status": "open", "found_at": "pre-release"}]})
+        got = me.derive_escape_rate(p)
+    rec('DER-001', '度量', '台账 4 条带 found_at、其中 1 条上线后发现 -> e=0.25',
+        got.get('e') == 0.25 and got.get('tagged') == 4 and got.get('postRelease') == 1,
+        got, expected='e=0.25（1/4）', actual=str(got.get('e')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "stage": "RELEASE", "status": "open"},
+            {"id": "B", "stage": "VERIFY", "status": "open"}]})
+        got2 = me.derive_escape_rate(p)
+        obs = p / 'obs.json'
+        obs.write_text(json.dumps({"p": 1.0, "tfb": 5, "c": 0.9, "f": 0.0, "d": 3, "tau": 8}),
+                       encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(SKILL/"scripts"/"度量.py")} {q(p)} --input {q(obs)} --derive-e --risk internal')
+        out = json.loads(r['stdout'])
+    rec('DER-002', '度量', '无 found_at 时 --derive-e 报不可测（不许拿 stage 顶替），H 保持 null',
+        got2.get('e') is None and 'found_at' in (got2.get('note') or '')
+        and r['exit_code'] == 3 and out['H'] is None and out['values']['e'] is None
+        and out['escapeDerivation']['tagged'] == 0,
+        {'derive': got2, 'exit': r['exit_code'], 'H': out['H'], 'e': out['values']['e']},
+        expected='e 不可测 / H=null / exit 3', actual=str(got2.get('e')))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1972,6 +2011,7 @@ def main():
     test_structure_and_wiring()
     test_patrol()
     test_loop_dynamics()
+    test_escape_rate()
     test_license_terms()
     test_line_endings()
     test_retro_close()

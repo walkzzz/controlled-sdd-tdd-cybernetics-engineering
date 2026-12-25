@@ -180,6 +180,43 @@ def goodhart_check(m: Dict[str, Any], risk: str) -> Dict[str, Any]:
                      "再谈提高覆盖率") if suspect else "无 Goodhart 迹象"}
 
 
+def derive_escape_rate(project: Path) -> Dict[str, Any]:
+    """从台账推逃逸率 e（上线后缺陷 ÷ 总缺陷），只认显式的发现阶段字段。
+
+    为什么必须显式：台账里的 `stage` 是流程阶段（INIT/VERIFY/RELEASE），不是「上线前/后」。
+    拿 RELEASE 当「上线后发现」算出一个漂亮的 e，是最典型的口径窜改（理论 §11.4 统计纪律）。
+    没有 `found_at` 就老实说「不可测」，并告诉对方怎么补。
+    """
+    p = project / ".csiv" / "issues.json"
+    rows: List[Dict[str, Any]] = []
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            rows = [i for i in (data.get("issues") or []) if isinstance(i, dict)]
+        except (OSError, ValueError):
+            return {"e": None, "note": "issues.json 不可解析"}
+    else:
+        jl = project / ".csiv" / "issues.jsonl"
+        if not jl.exists():
+            return {"e": None, "note": "没有 .csiv/issues.json，无法推 e"}
+        try:
+            for line in jl.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rows.append(json.loads(line))
+        except (OSError, ValueError):
+            return {"e": None, "note": "issues.jsonl 不可解析"}
+    tagged = [r for r in rows if str(r.get("found_at") or "").strip()]
+    if not tagged:
+        return {"e": None, "total": len(rows), "tagged": 0,
+                "note": "台账 %d 条里没有 found_at 字段：分批补 recorded 时的 CSIV_FOUND_AT，"
+                        "或用 --input 直接给 e；不许拿 stage 顶替" % len(rows)}
+    post = sum(1 for r in tagged if str(r.get("found_at")).strip().lower() == "post-release")
+    return {"e": round(post / len(tagged), 4), "total": len(tagged), "tagged": len(tagged),
+            "postRelease": post, "untagged": len(rows) - len(tagged),
+            "note": "" if len(tagged) == len(rows) else
+                    "%d 条未标 found_at，暂未计入分母" % (len(rows) - len(tagged))}
+
+
 def threshold_gaps(m: Dict[str, Any], risk: str) -> List[Dict[str, Any]]:
     th = THRESHOLDS[risk]
     out = []
@@ -285,6 +322,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--week", help="统计周（ISO，如 2026-W52）")
     ap.add_argument("--intervention", action="append", default=[],
                     help="本周做的阈值/规则/用例变更及依据，可重复；不写就永远到不了 M5")
+    ap.add_argument("--derive-e", action="store_true",
+                    help="e 从 .csiv/issues.json 的 found_at 推（缺字段则报不可测，不猜）")
     args = ap.parse_args(argv)
 
     project = Path(args.project).resolve()
@@ -319,6 +358,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if entry.get("H") is not None:
             last = entry
             break
+    derived: Dict[str, Any] = {}
+    if args.derive_e and pick(raw, "e") is None:
+        derived = derive_escape_rate(project)
+        if derived.get("e") is not None:
+            raw = dict(raw, e=derived["e"])
     m = compute(raw, last)
     result: Dict[str, Any] = {"status": m["status"], "risk": args.risk,
                               "thresholds": THRESHOLDS[args.risk], "measured_at": utcnow(),
@@ -334,6 +378,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         result["hint"] = m.get("hint")
     result["loopValue"] = loop_value_rate(project)
+    if derived:
+        result["escapeDerivation"] = derived
 
     if args.write and m["status"] == "ok":
         entry = {"at": result["measured_at"], "week": args.week, "risk": args.risk,

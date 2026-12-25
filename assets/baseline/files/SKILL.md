@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.9.0
+  version: 1.10.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.9.0
+version: 1.10.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -226,6 +226,8 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 **外环巡检**：`python3 scripts/巡检.py <项目根> --risk b2b [--layers 层级.json]` 一次汇总四层证据、成熟度与门禁适配、结构形状、闭环增值率、双环节奏，写成 `.csiv/周报.md`，并逐条回答附录 B.2 的五问（能自动答的标「自动」，答不了的写「需人工」，不编）。结论为 `ok / alert / insufficient-data`，后两者退出 3。它会专门抓两种「装了但没用」的状态：**外环节奏过慢**（度量间隔中位 > 14 天）、**双环倒置**（tfb 已不短于外环间隔，巡检拿到的是过期反馈），以及**门禁虚设**（block 态跑了两周以上、`gate_hits.blocked` 仍为 0）。理论 §4 的稳定条件是 \(T_{in} \ll T_{out}\)：内环有 RGR 和门禁盯着，外环若靠「想起来才看」，复盘就只能靠记忆。
 
 **M5 的通路**：自适应证据来自 `.csiv/metrics.json` 里带 `interventions` 的记录，所以改阈值/规则时必须写进去——`python3 scripts/度量.py <项目根> --input 观测.json --write --intervention "cΔ 阈值 75→80，依据控制律②"`。不记干预，`成熟度.py` 看到的 `adaptiveEvidence` 永远是 false，M5 在结构上不可达。
+
+**逃逸率 e 的采集口径**：`e` 只认「上线后发现 ÷ 总数」。记录问题时用 `CSIV_FOUND_AT=post-release` 标注上线后发现（默认 `pre-release`），再用 `python3 scripts/度量.py <项目根> --input 观测.json --derive-e` 推。**不许拿台账的 `stage` 顶替**——`INIT / VERIFY / RELEASE / RETRO` 是流程阶段，不是发现阶段，混用会凭空造出一个漂亮的逃逸率；没有标注就报「不可测」。
 
 **阈值起点（理论附录 B.1，`度量.py --risk` 对应）**：内部工具 cΔ ≥ 60% / e ≤ 15% / tfb ≤ 15 min / f ≤ 5%；B2B SaaS ≥ 80% / ≤ 8% / ≤ 10 min / ≤ 2%；金融基础设施 ≥ 90% / ≤ 3% / ≤ 5 min / ≤ 1%。阈值是起点不是终点：连续两周 H 上升才允许小幅放宽，跌破预警线立即收紧，每次调整留档。
 
