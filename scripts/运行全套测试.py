@@ -1987,6 +1987,73 @@ def test_escape_rate():
         expected='e 不可测 / H=null / exit 3', actual=str(got2.get('e')))
 
 
+def test_change_coverage():
+    """DER-003..005：变更覆盖率 cΔ 只能由「真实 diff ∩ 真实覆盖率报告」得出。
+
+    cΔ 是最容易被伪造的数字：手填一个 0.85 就能让 H 变成健康。三条用例把口径钉死——
+    分母只含被改动、且有覆盖率数据的语句行；报告里没有的文件计入 unmeasured 而不是当未覆盖；
+    分母为 0 时老实说「无可判定变更语句」，不拿 0 或 1 冒充。
+    """
+    me = _load_script('度量.py')
+    cov = {"files": {"src/a.py": {"executed_lines": [1, 2, 3, 7], "missing_lines": [4, 5]},
+                     "src/b.py": {"executed_lines": [10], "missing_lines": [11, 12]}}}
+    diff = ("diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+            "@@ -1,0 +2,4 @@\n+y1\n+y2\n+y3\n+y4\n"
+            "diff --git a/src/b.py b/src/b.py\n--- a/src/b.py\n+++ b/src/b.py\n"
+            "@@ -9,0 +10,2 @@\n+n1\n+n2\n"
+            "diff --git a/src/new.py b/src/new.py\n--- /dev/null\n+++ b/src/new.py\n"
+            "@@ -0,0 +1,4 @@\n+a\n+b\n+c\n+d\n")
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'coverage.json', cov)
+        (p / 'changes.diff').write_text(diff, encoding='utf-8', newline='\n')
+        got = me.derive_change_coverage(p, None, str(p / 'changes.diff'), None)
+        obs = p / 'obs.json'
+        obs.write_text(json.dumps({"p": 1.0, "e": 0.05, "tfb": 5, "f": 0.0}),
+                       encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(SKILL/"scripts"/"度量.py")} {q(p)} --input {q(obs)} --derive-c '
+                f'--diff {q(p/"changes.diff")} --risk internal')
+        out = json.loads(r['stdout'])
+    rec('DER-003', '度量', 'diff ∩ coverage 推 cΔ=0.5（6 行可判定、3 行覆盖），未度量文件单独计数',
+        got.get('c') == 0.5 and got.get('measurableLines') == 6 and got.get('coveredLines') == 3
+        and got.get('unmeasuredLines') == 4 and out.get('changeCoverageDerivation', {}).get('c') == 0.5
+        and out['status'] == 'ok' and out['values']['c'] == 0.5,
+        {k: got.get(k) for k in ('c', 'measurableLines', 'coveredLines', 'unmeasuredLines')},
+        expected='c=0.5 / 6 可判定 / 3 覆盖 / 4 未度量', actual=str(got.get('c')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'changes.diff').write_text(diff, encoding='utf-8', newline='\n')
+        none_cov = me.derive_change_coverage(p, None, str(p / 'changes.diff'), None)
+        obs = p / 'obs.json'
+        obs.write_text(json.dumps({"p": 1.0, "e": 0.05, "tfb": 5, "f": 0.0}),
+                       encoding='utf-8', newline='\n')
+        r = run(f'{PY} {q(SKILL/"scripts"/"度量.py")} {q(p)} --input {q(obs)} --derive-c '
+                f'--diff {q(p/"changes.diff")} --risk internal')
+        out = json.loads(r['stdout'])
+    rec('DER-004', '度量', '没有覆盖率报告时 cΔ 报不可测，H=null 且退出 3（A1：不可观测不许估算）',
+        none_cov.get('c') is None and '覆盖率报告' in (none_cov.get('note') or '')
+        and r['exit_code'] == 3 and out['H'] is None and out['values']['c'] is None
+        and '覆盖率' in (out.get('hint') or ''),
+        {'derive': none_cov, 'exit': r['exit_code'], 'H': out['H'], 'hint': out.get('hint')},
+        expected='c 不可测 / H=null / exit 3', actual=str(none_cov.get('c')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True)
+        _wj(p / '.csiv' / 'coverage.json',
+            {"files": {"src/a.py": {"executed_lines": [1], "missing_lines": [2]}}})
+        comment_only = ("diff --git a/src/a.py b/src/a.py\n--- a/src/a.py\n+++ b/src/a.py\n"
+                        "@@ -40,0 +41,3 @@\n+# 说明\n+# 再说明\n+# 还是说明\n")
+        (p / 'changes.diff').write_text(comment_only, encoding='utf-8', newline='\n')
+        got3 = me.derive_change_coverage(p, None, str(p / 'changes.diff'), None)
+    rec('DER-005', '度量', '变更行全不在语句集（纯注释）时分母为 0，cΔ 报不可测而不是 1.0',
+        got3.get('c') is None and '可判定的变更语句' in (got3.get('note') or ''),
+        {'c': got3.get('c'), 'note': got3.get('note')},
+        expected='c 不可测 / 提示无可判定变更语句', actual=str(got3.get('c')))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2012,6 +2079,7 @@ def main():
     test_patrol()
     test_loop_dynamics()
     test_escape_rate()
+    test_change_coverage()
     test_license_terms()
     test_line_endings()
     test_retro_close()

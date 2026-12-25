@@ -118,11 +118,14 @@ def compute(raw: Dict[str, Any], carried: Optional[Dict[str, Any]] = None) -> Di
         elif v is None:
             missing.append(k)
         values[k] = v
-    if "p" in missing or "e" in missing:
-        # 通过率与逃逸率是 H 的骨架项：缺任一项，H 不成立，也不许用 0 冒充。
+    if any(k in missing for k in ("p", "c", "e")):
+        # p 通过率、cΔ 变更覆盖率、e 逃逸率是 H 的三个骨架项：缺任一项，H 不成立。
+        # cΔ 必须算骨架——它权重 0.25 与 e 并列，是「改动被验证了多少」的唯一直接信号；
+        # 少了它还按剩余项归一化，等于「没测覆盖率」反而更容易得到健康结论。
         return {"status": "insufficient-data", "H": None, "missing": missing,
                 "values": values, "carried": used,
-                "hint": "补 p（通过率）与 e（逃逸率）后再算；理论 11.4：不把「无数据」填成 0"}
+                "hint": "补 p（通过率）、cΔ（变更覆盖率）与 e（逃逸率）后再算；"
+                        "理论 11.4：不把「无数据」填成 0，也不许少一项就重新归一化"}
     total_w = sum(W[k] for k in W if values[k] is not None)
     H = 0.0
     for k in W:
@@ -215,6 +218,161 @@ def derive_escape_rate(project: Path) -> Dict[str, Any]:
             "postRelease": post, "untagged": len(rows) - len(tagged),
             "note": "" if len(tagged) == len(rows) else
                     "%d 条未标 found_at，暂未计入分母" % (len(rows) - len(tagged))}
+
+
+COVERAGE_CANDIDATES = (".csiv/coverage.json", "coverage.json",
+                       "coverage/coverage.json", "htmlcov/coverage.json")
+
+
+def _find_coverage(project: Path) -> Optional[Path]:
+    for rel in COVERAGE_CANDIDATES:
+        p = project / rel
+        if p.exists():
+            return p
+    return None
+
+
+def _parse_changed_lines(diff_text: str) -> Dict[str, set]:
+    """从 unified diff 取「新侧被改动的行号」。只看 @@ 头，不依赖 +/- 逐行状态。
+
+    为什么只算新增侧：cΔ 的分母是「这次改动引入的行」，删掉的旧行没有可覆盖性，
+    把它们算进分母等于用不可能被测试覆盖的行稀释覆盖率（理论 §11.4 口径必须同源）。
+    """
+    out: Dict[str, set] = {}
+    cur: Optional[str] = None
+    newno = 0
+    for line in diff_text.splitlines():
+        if line.startswith("+++ "):
+            name = line[4:].strip()
+            if name == "/dev/null":
+                cur = None
+                continue
+            cur = name[2:] if name.startswith("b/") else name
+            out.setdefault(cur, set())
+            continue
+        if line.startswith("@@"):
+            m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", line)
+            newno = int(m.group(1)) if m else 0
+            continue
+        if cur is None or line.startswith("diff --git") or line.startswith("\\"):
+            continue
+        # 逐行判状态：只认 '+' 新增行。这样即使上游给的是 -U3 的 diff，
+        # 上下文行也不会被算成「变更」（否则分母被上下文稀释，cΔ 假低）。
+        if line.startswith("+"):
+            out[cur].add(newno)
+            newno += 1
+        elif line.startswith(" "):
+            newno += 1
+        elif line.startswith("-"):
+            pass
+    return out
+
+
+def _parse_coverage(path: Path, project: Path) -> Dict[str, Dict[str, set]]:
+    """读 coverage.py 的 JSON 报告（`coverage json`）：每文件 executed_lines / missing_lines。"""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    files = data.get("files") if isinstance(data, dict) else None
+    if not isinstance(files, dict):
+        raise ValueError("不是 coverage.py JSON 报告（缺 files 字段）")
+    out: Dict[str, Dict[str, set]] = {}
+    for raw_name, info in files.items():
+        if not isinstance(info, dict):
+            continue
+        fp = Path(str(raw_name))
+        try:
+            rel = fp.resolve().relative_to(project).as_posix() if fp.is_absolute() \
+                else fp.as_posix().lstrip("./")
+        except ValueError:
+            rel = fp.as_posix()
+        out[rel] = {
+            "exec": {int(x) for x in (info.get("executed_lines") or [])},
+            "stmt": {int(x) for x in (info.get("executed_lines") or [])}
+                    | {int(x) for x in (info.get("missing_lines") or [])},
+        }
+    return out
+
+
+def derive_change_coverage(project: Path, coverage_path: Optional[str] = None,
+                           diff_path: Optional[str] = None,
+                           diff_base: Optional[str] = None) -> Dict[str, Any]:
+    """从「真实 diff + 真实覆盖率报告」推 cΔ（覆盖的变更语句 ÷ 变更语句）。
+
+    只算三种东西的交集：diff 新侧行号 ∩ 覆盖率报告里的语句行 ∩ 有覆盖率数据的文件。
+    三处任一缺失都不许补 0：
+      - 没有覆盖率报告 → 完全没有观测（A1：不可观测就不可控），c 不可测；
+      - 变更文件不在报告里 → 这些行「未度量」，单独计入 unmeasuredLines，不混进分母；
+      - 变更行全是空行/注释（不在语句集）→ 分母为 0，直接说「无可判定变更行」。
+    """
+    cov = Path(coverage_path) if coverage_path else _find_coverage(project)
+    if cov is None or not Path(cov).exists():
+        return {"c": None, "coverageSource": None,
+                "note": "没有覆盖率报告（找过 %s）：先跑 coverage json，或用 --coverage 指定；"
+                        "按 A1 不采信任何估算值" % " / ".join(COVERAGE_CANDIDATES)}
+
+    diff_text, diff_source = None, None
+    if diff_path:
+        dp = Path(diff_path)
+        if not dp.exists():
+            return {"c": None, "coverageSource": str(cov), "note": "diff 文件不存在: %s" % dp}
+        diff_text, diff_source = dp.read_text(encoding="utf-8", errors="replace"), str(dp)
+    elif (project / ".csiv" / "changes.diff").exists():
+        dp = project / ".csiv" / "changes.diff"
+        diff_text, diff_source = dp.read_text(encoding="utf-8", errors="replace"), str(dp)
+    else:
+        import subprocess
+        base = diff_base or "HEAD"   # 支持 "HEAD"（工作区未提交）与 "A..B"（区间）
+        cmd = ["git", "-C", str(project), "diff", "--unified=0", "--no-color", base]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        except (OSError, ValueError) as exc:
+            return {"c": None, "coverageSource": str(cov), "note": "取 diff 失败: %s" % exc}
+        if proc.returncode != 0:
+            return {"c": None, "coverageSource": str(cov),
+                    "note": "git diff 失败（%s）：用 --diff 指定 diff 文件或 --diff-base 指定基线"
+                            % (proc.stderr or "").strip()[:120]}
+        diff_text, diff_source = proc.stdout, "git diff --unified=0 %s" % base
+
+    try:
+        cov_map = _parse_coverage(Path(cov), project)
+    except (OSError, ValueError) as exc:
+        return {"c": None, "coverageSource": str(cov), "diffSource": diff_source,
+                "note": "覆盖率报告不可解析: %s" % exc}
+
+    changed = _parse_changed_lines(diff_text or "")
+    if not changed:
+        return {"c": None, "coverageSource": str(cov), "diffSource": diff_source,
+                "note": "diff 里没有新增侧改动行（空 diff 或纯删除）：分母为 0，cΔ 不可测"}
+
+    measurable = covered = unmeasured = 0
+    files: List[Dict[str, Any]] = []
+    for name, lines in sorted(changed.items()):
+        info = cov_map.get(name)
+        if info is None:
+            unmeasured += len(lines)
+            files.append({"file": name, "changed": len(lines), "measurable": 0,
+                          "covered": 0, "note": "覆盖率报告里没有这个文件"})
+            continue
+        inter = lines & info["stmt"]
+        hit = inter & info["exec"]
+        measurable += len(inter)
+        covered += len(hit)
+        files.append({"file": name, "changed": len(lines), "measurable": len(inter),
+                      "covered": len(hit),
+                      "note": "" if inter else "变更行不在语句集（空行/注释/纯格式）"})
+
+    if measurable == 0:
+        return {"c": None, "coverageSource": str(cov), "diffSource": diff_source,
+                "changedFiles": len(changed), "unmeasuredLines": unmeasured, "files": files,
+                "note": "没有可判定的变更语句（变更行全是空行/注释，或变更文件都没有覆盖率数据）"}
+
+    note = "分母只含「有覆盖率数据的变更语句」%d 行" % measurable
+    if unmeasured:
+        note += "；另有 %d 行变更所在文件不在覆盖率报告里，未计入（未度量不等于未覆盖）" % unmeasured
+    return {"c": round(covered / measurable, 4), "coverageSource": str(cov),
+            "diffSource": diff_source, "changedFiles": len(changed),
+            "changedLines": sum(len(v) for v in changed.values()),
+            "measurableLines": measurable, "coveredLines": covered,
+            "unmeasuredLines": unmeasured, "files": files, "note": note}
 
 
 def threshold_gaps(m: Dict[str, Any], risk: str) -> List[Dict[str, Any]]:
@@ -324,6 +482,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="本周做的阈值/规则/用例变更及依据，可重复；不写就永远到不了 M5")
     ap.add_argument("--derive-e", action="store_true",
                     help="e 从 .csiv/issues.json 的 found_at 推（缺字段则报不可测，不猜）")
+    ap.add_argument("--derive-c", action="store_true",
+                    help="cΔ 从真实 diff ∩ coverage.py JSON 报告推（缺报告则报不可测，不估算）")
+    ap.add_argument("--coverage", help="覆盖率报告路径（默认找 .csiv/coverage.json 等）")
+    ap.add_argument("--diff", help="diff 文件路径（默认 .csiv/changes.diff，或 git diff）")
+    ap.add_argument("--diff-base", help="git diff 基线，如 HEAD（工作区）或 main..HEAD（区间）")
     args = ap.parse_args(argv)
 
     project = Path(args.project).resolve()
@@ -358,11 +521,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         if entry.get("H") is not None:
             last = entry
             break
-    derived: Dict[str, Any] = {}
+    escape: Dict[str, Any] = {}
+    change: Dict[str, Any] = {}
     if args.derive_e and pick(raw, "e") is None:
-        derived = derive_escape_rate(project)
-        if derived.get("e") is not None:
-            raw = dict(raw, e=derived["e"])
+        escape = derive_escape_rate(project)
+        if escape.get("e") is not None:
+            raw = dict(raw, e=escape["e"])
+    if args.derive_c and pick(raw, "c") is None:
+        change = derive_change_coverage(project, args.coverage, args.diff, args.diff_base)
+        if change.get("c") is not None:
+            raw = dict(raw, c=change["c"])
     m = compute(raw, last)
     result: Dict[str, Any] = {"status": m["status"], "risk": args.risk,
                               "thresholds": THRESHOLDS[args.risk], "measured_at": utcnow(),
@@ -378,8 +546,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         result["hint"] = m.get("hint")
     result["loopValue"] = loop_value_rate(project)
-    if derived:
-        result["escapeDerivation"] = derived
+    if escape:
+        result["escapeDerivation"] = escape
+    if change:
+        result["changeCoverageDerivation"] = change
+        if change.get("c") is None:
+            # 推不出来就要说清楚为什么，否则下一个人只会看到「H 是 null」而不知道卡在哪。
+            result["hint"] = ((result.get("hint") or "") +
+                              " cΔ 不可测：" + str(change.get("note") or "")).strip()
 
     if args.write and m["status"] == "ok":
         entry = {"at": result["measured_at"], "week": args.week, "risk": args.risk,
