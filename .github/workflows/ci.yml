@@ -5,6 +5,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  # 外环（理论 §4：T_in ≪ T_out）。内环由 push/PR 触发，外环必须有独立的定时心跳，
+  # 否则「巡检」只能靠人想起来。每周一 01:00 UTC（北京 09:00）跑一次，
+  # 与本地 `CSIV-Weekly-Patrol` 计划任务同频；本机无管理员权限注册 OS 任务时，
+  # 这条 schedule 就是外环的机器化证据（见 references/缺口清单.md）。
+  schedule:
+    - cron: '0 1 * * 1'
 
 jobs:
   suite:
@@ -66,3 +72,48 @@ jobs:
           name: csiv-evidence-${{ matrix.os }}
           path: scripts/测试与证据/结果.json
           if-no-files-found: warn
+
+  patrol:
+    name: 外环巡检（定时心跳）
+    # 只在定时触发时跑：push/PR 由 suite job 负责，重复跑一遍只是浪费。
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 造一个最小项目（只有台账，没有覆盖率）
+        shell: bash
+        run: |
+          mkdir -p .csiv-fixture/.csiv
+          python - <<'PY'
+          import json, pathlib
+          d = pathlib.Path('.csiv-fixture/.csiv')
+          rows = [
+              {"id": "OBS-1", "severity": "major", "status": "closed",
+               "resolution": "补 2 条用例", "found_phase": "post-release",
+               "found_at": "2026-12-01T00:00:00Z", "closed_at": "2026-12-03T00:00:00Z"},
+              {"id": "OBS-2", "severity": "minor", "status": "open", "found_phase": "pre-release",
+               "found_at": "2026-12-02T00:00:00Z"},
+          ]
+          (d / 'issues.json').write_text(json.dumps({"issues": rows}, ensure_ascii=False), encoding='utf-8')
+          PY
+      - name: 巡检（不可测就退 3，不许当绿）
+        shell: bash
+        run: |
+          set +e
+          python scripts/巡检.py .csiv-fixture --risk b2b --print
+          code=$?
+          echo "patrol exit=$code"
+          if [ "$code" -eq 2 ]; then echo "::error::巡检参数错误"; exit 1; fi
+          if [ ! -f .csiv-fixture/.csiv/周报.md ]; then echo "::error::周报未生成，外环没落地"; exit 1; fi
+          echo "周报字节: $(wc -c < .csiv-fixture/.csiv/周报.md)"
+      - name: 上传周报
+        uses: actions/upload-artifact@v4
+        with:
+          name: csiv-weekly-report
+          path: .csiv-fixture/.csiv/周报.md

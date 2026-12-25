@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.25.0
+  version: 1.26.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.25.0
+version: 1.26.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -93,6 +93,7 @@ doctor 校验：python3/bash 可用、Skill 脚本与模板齐全、`state.json`
    （也可 `--match 关键词`；ID 直接抄复盘报告；`--dry-run` 先看命中）。
    退出码：0=已关闭，3=重复关闭（幂等），2=参数错误或无匹配。**关闭会同时写 `.csiv/issues.json`**（度量统计读它）：只改 jsonl 的话，`τ` 永远说「缺 closed_at」、闭环增值率永远 0——看着像数据问题，其实是接线问题。
    关闭前先看分诊：`python3 scripts/关闭问题.py <项目根> --triage`（**只读**）把未关闭项分成三档——可关（处置已含用例/规则/门禁/阈值）、待补沉淀（有处置但没落资产）、待判（连处置都没写），并列出两个台账之间只存在于一边的 id。它不写盘、不猜哪条已修。
+   批量关走 `--auto [--apply]`：它只接分诊里「可关」那一档，默认干跑，`--apply` 才写，写前先把 jsonl 备份成 `issues.jsonl.bak`，两本台账一起改。**没有处置、或处置没写沉淀物的条目永远不会被它关掉**（那是定律 7 的硬要求，也是工具不该有的立场：它不知道那段代码到底修没修）。
 7. **禁止「重复项」**：复核复盘输出时，`closed` 增加而 `total` 不变，才证明关闭生效；若 `closed` 一直是 0，
    先怀疑关闭入口缺失，而不是「问题真的都没修」。
 
@@ -227,7 +228,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 
 **新项目接线**：`python3 scripts/接线.py <项目根> --risk b2b`（默认 dry-run，只打印计划），加 `--apply` 才落 L1 准出判据、L2 空档案 + `.csiv/layers.json` 分层骨架、L3 `gate_mode: alarm`。它不覆盖已有判据、不改人定过的 `gate_mode`、不覆盖已有的 `layers.json`；请求 `block` 但按请求强度算出的适配不是「有效」时拒绝（退出 4）。定律 4 判的是**请求强度下的适配**，不是当前适配——M1 没门禁时 `gate_fit` 本就是「有效」，但这不代表能一步跳到 block。写出的 `layers.json` 只给槽位（`unit/api/e2e` 的 `count/minutes/asserts` 全为 `null`），**不预填 0**：0 会被读成「这层没有用例」，`null` 才表示「还没填」，后者会老老实实让形状检查停在不可测。
 
-**历史台账补字段**：`python3 scripts/补字段.py <项目根>` 只读列出还缺 `found_at` / `closed_at` 各多少条；`--template .csiv/待补字段.json` 生成待填表（每个 id 一行、值全为 `null`）；`--apply 表.json` 校验后写回。三条硬规矩：**不从 `stage` 之类字段推断发现阶段**（那是流程阶段，不是发现时间）、**不批量填同一时间**（历史条目不同日）、**`derivedFrom`/`inferred`/`estimated` 之类来源标记整份拒绝**——这两个字段的语义是「实测时间」，掺进推断值之后没人再分得清哪条是真的。校验不过时一个字节都不写，退出 2。
+**历史台账补字段**：`python3 scripts/补字段.py <项目根>` 只读列出还缺 `found_at` / `closed_at` / `found_phase` 各多少条；`--template .csiv/待补字段.json` 生成待填表（每个 id 一行、值全为 `null`）；`--apply 表.json` 校验后写回。**四个字段语义不许混**：`found_at` 是发现时间、`closed_at` 是关闭时间、`found_phase` 才是发现阶段（`pre-release`/`post-release`，`e` 只认它）、`at` 是记录时刻（脚本自动写，不归人填）。三条硬规矩：**不从 `stage` 推断发现阶段**（那是流程阶段）、**不批量填同一时间**、**`derivedFrom`/`inferred`/`estimated` 之类来源标记整份拒绝**。历史条目真的没人记得时间时，用 `--mark-legacy --write` 打 `found_at_source=legacy-unknown` —— **只标来源、不写时间**：记录时刻 `at` 不等于发现时刻，把 `at` 复制成 `found_at` 就是给 RCA 造一条假时间线。校验不过时一个字节都不写，退出 2。
 
 **外环巡检**：`python3 scripts/巡检.py <项目根> --risk b2b [--layers 层级.json]` 一次汇总四层证据、成熟度与门禁适配、结构形状、闭环增值率、双环节奏，写成 `.csiv/周报.md`，并逐条回答附录 B.2 的五问（能自动答的标「自动」，答不了的写「需人工」，不编）。结论为 `ok / alert / insufficient-data`，后两者退出 3。它会专门抓两种「装了但没用」的状态：**外环节奏过慢**（度量间隔中位 > 14 天）、**双环倒置**（tfb 已不短于外环间隔，巡检拿到的是过期反馈），以及**门禁虚设**（block 态跑了两周以上、`gate_hits.blocked` 仍为 0）。理论 §4 的稳定条件是 \(T_{in} \ll T_{out}\)：内环有 RGR 和门禁盯着，外环若靠「想起来才看」，复盘就只能靠记忆。周报里还有一段**状态向量趋势**：七个分量逐项给本周/上周/方向/判读——H 是加权值，单项恶化会被别的改善掩盖，所以必须逐项看。分层统计会**自动发现** `.csiv/layers.json`，不必每次手传。骨架里只有 `null` 槽位时，周报写「已就位但没填数：形状不判定」并保留退出 3——有文件不等于有证据。
 
@@ -241,7 +242,8 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 
 **flaky 率采集（定律 5）**：`python3 scripts/采集.py <项目根> --junit ".csiv/runs/run*.xml"` 解析同一提交的多份 junit 报告，逐用例比对，得出**用例级** f（真值）；`--cmd "<命令>" --repeat N` 只给**命令级**不一致率 `fCmd`，并让 `f` 留空。三条不许的规矩：**一直红的用例不算 flaky**（那是坏用例，进 `alwaysFail`，要修不要隔离）、**命令级下界不许当 f 填进 S(t)**、**只有一份报告时判不可测**（f 的定义要求至少两轮）。另一处踩过的坑：`--cmd` 里可执行路径带空格时，`shell=True` 会把它切断，三次运行全 exit 1、每次 0.03 秒，于是 `fCmd=0.0` 被读成「没有噪声」——所以脚本会自动补引号（`resolvedCmd` 可查），且全部轮次失败时判 `all-runs-failed` 退 3，绝不让一条没跑起来的命令变成绿灯。
 
-**逃逸率 e 的采集口径**：`e` 只认「上线后发现 ÷ 总数」。记录问题时用 `CSIV_FOUND_AT=post-release` 标注上线后发现（默认 `pre-release`），再用 `python3 scripts/度量.py <项目根> --input 观测.json --derive-e` 推。**不许拿台账的 `stage` 顶替**——`INIT / VERIFY / RELEASE / RETRO` 是流程阶段，不是发现阶段，混用会凭空造出一个漂亮的逃逸率；没有标注就报「不可测」。
+**逃逸率 e 的采集口径**：`e = 上线后发现 ÷ 已标注发现阶段`。记录问题时用 `CSIV_FOUND_AT=post-release`（或 `pre-release`）写 `found_phase`；**不设就不填**，旧版的默认值是 `pre-release`，等于每条都被替用户记成「上线前发现」，`e` 从此恒为 0——一个从不报警的指标。`python3 scripts/度量.py <项目根> --input 观测.json --derive-e` 会读 `found_phase`，兼容 v1.25 及更早在 `found_at` 里放阶段标签的旧行；`found_at` 里是**时间戳**的行判 `misplaced`：时间是发现时刻，不是发现阶段，既不当 post 也不当 pre。可判条目覆盖率 < 80% 时只给参考值 `ePartial` 并让 `e=null`（那是抽样噪声，不是观测值），**不许拿台账的 `stage` 顶替**（`INIT/VERIFY/RELEASE/RETRO` 是流程阶段）。
+
 
 **变更覆盖率 cΔ 的采集口径**：`cΔ` 只认「覆盖的变更语句 ÷ 变更语句」。先出覆盖率报告（Python：`coverage json -o .csiv/coverage.json`；MoonBit：`moon coverage analyze && moon coverage report -f cobertura -o .csiv/coverage.xml`；Java/JS 的 cobertura 报告直接可用），再 `python3 scripts/度量.py <项目根> --input 观测.json --derive-c`：脚本自己跑 `git diff -U0`（或用 `--diff` 指定 diff、`--diff-base main..HEAD` 指定区间），只取新增行 ∩ 报告里的语句行。报告里没有的变更文件计入 `unmeasuredLines`，**不当未覆盖**；变更行全是注释时空行/注释不进语句集，分母为 0 就报「无可判定变更语句」，**不许算成 1.0**。Windows 上报告写反斜杠、git 写斜杠，脚本会归一路径（不归一就会出现「一条都对不上」的假阴性）。
 

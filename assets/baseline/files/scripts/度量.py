@@ -183,41 +183,108 @@ def goodhart_check(m: Dict[str, Any], risk: str) -> Dict[str, Any]:
                      "再谈提高覆盖率") if suspect else "无 Goodhart 迹象"}
 
 
-def derive_escape_rate(project: Path) -> Dict[str, Any]:
-    """从台账推逃逸率 e（上线后缺陷 ÷ 总缺陷），只认显式的发现阶段字段。
+PHASE_TOKENS = {
+    "pre-release": "pre", "pre_release": "pre", "prerelease": "pre", "pre": "pre",
+    "post-release": "post", "post_release": "post", "postrelease": "post", "post": "post",
+}
+# e 的分母覆盖率下限。低于它只给参考值 ePartial，不让它进 H——
+# 「38 条里 5 条可判」算出来的 e 不是观测值，是抽样噪声。
+MIN_E_COVERAGE = 0.8
 
-    为什么必须显式：台账里的 `stage` 是流程阶段（INIT/VERIFY/RELEASE），不是「上线前/后」。
-    拿 RELEASE 当「上线后发现」算出一个漂亮的 e，是最典型的口径窜改（理论 §11.4 统计纪律）。
-    没有 `found_at` 就老实说「不可测」，并告诉对方怎么补。
-    """
+
+def _ledger_rows(project: Path) -> Optional[List[Dict[str, Any]]]:
+    """读台账：优先 issues.json（度量侧），没有就用 issues.jsonl。"""
     p = project / ".csiv" / "issues.json"
-    rows: List[Dict[str, Any]] = []
     if p.exists():
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-            rows = [i for i in (data.get("issues") or []) if isinstance(i, dict)]
         except (OSError, ValueError):
-            return {"e": None, "note": "issues.json 不可解析"}
-    else:
-        jl = project / ".csiv" / "issues.jsonl"
-        if not jl.exists():
-            return {"e": None, "note": "没有 .csiv/issues.json，无法推 e"}
-        try:
-            for line in jl.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    rows.append(json.loads(line))
-        except (OSError, ValueError):
-            return {"e": None, "note": "issues.jsonl 不可解析"}
-    tagged = [r for r in rows if str(r.get("found_at") or "").strip()]
+            return None
+        if isinstance(data, dict):
+            return [i for i in (data.get("issues") or []) if isinstance(i, dict)]
+        if isinstance(data, list):
+            return [i for i in data if isinstance(i, dict)]
+        return None
+    jl = project / ".csiv" / "issues.jsonl"
+    if not jl.exists():
+        return None
+    rows: List[Dict[str, Any]] = []
+    try:
+        for line in jl.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+    except (OSError, ValueError):
+        return None
+    return rows
+
+
+def phase_of(row: Dict[str, Any]) -> Tuple[Optional[str], str]:
+    """一条问题的发现阶段：返回 (phase, source)。
+
+    phase ∈ {"pre", "post", None}；source ∈ {"found_phase", "found_at", "misplaced", "none"}。
+    `misplaced` 指 found_at 里放的是时间戳——那是发现时间，不是发现阶段，
+    它既不能当 post，也绝不能当 pre（v1.25 前就是把它当 pre 吞进分母，e 恒为 0）。
+    """
+    ph = str(row.get("found_phase") or "").strip().lower()
+    if ph:
+        return PHASE_TOKENS.get(ph), "found_phase"
+    raw = str(row.get("found_at") or "").strip().lower()
+    if not raw:
+        return None, "none"
+    if raw in PHASE_TOKENS:
+        return PHASE_TOKENS[raw], "found_at"
+    return None, "misplaced"
+
+
+def derive_escape_rate(project: Path) -> Dict[str, Any]:
+    """从台账推逃逸率 e（上线后发现 ÷ 已标注发现阶段），只认可解释的口径。
+
+    为什么必须显式：台账里的 `stage` 是流程阶段（INIT/VERIFY/RELEASE），不是「上线前/后」。
+    拿 RELEASE 当「上线后发现」算出一个漂亮的 e，是最典型的口径窜改（理论 §11.4 统计纪律）。
+
+    覆盖不足时给 ePartial 而不是 e：**参考值可以看，但不许驱动 H**。
+    没有可判条目就老实说「不可测」，并指出去补哪个字段。
+    """
+    rows = _ledger_rows(project)
+    if rows is None:
+        return {"e": None, "note": "没有可解析的 .csiv/issues.json 或 .csiv/issues.jsonl，无法推 e"}
+    total = len(rows)
+    if not total:
+        return {"e": None, "total": 0, "tagged": 0, "coverage": 0.0,
+                "note": "台账为空：e 不可测（空台账不是零逃逸）"}
+    counts = {"pre": 0, "post": 0}
+    misplaced, no_phase = [], []
+    legacy_field = 0
+    for r in rows:
+        phase, source = phase_of(r)
+        if phase:
+            counts[phase] += 1
+            if source == "found_at":
+                legacy_field += 1
+            continue
+        (misplaced if source == "misplaced" else no_phase).append(str(r.get("id") or "")[:40])
+    tagged = counts["pre"] + counts["post"]
+    coverage = tagged / total
+    base = {"total": total, "tagged": tagged, "coverage": round(coverage, 4),
+            "preRelease": counts["pre"], "postRelease": counts["post"],
+            "misplacedTimeInFoundAt": len(misplaced),
+            "noPhase": len(no_phase), "legacyPhaseInFoundAt": legacy_field}
+    hint = ("补法：新条目用 CSIV_FOUND_AT=pre-release|post-release 记录，"
+            "历史条目在 补字段.py --template 生成的表里填 found_phase")
     if not tagged:
-        return {"e": None, "total": len(rows), "tagged": 0,
-                "note": "台账 %d 条里没有 found_at 字段：分批补 recorded 时的 CSIV_FOUND_AT，"
-                        "或用 --input 直接给 e；不许拿 stage 顶替" % len(rows)}
-    post = sum(1 for r in tagged if str(r.get("found_at")).strip().lower() == "post-release")
-    return {"e": round(post / len(tagged), 4), "total": len(tagged), "tagged": len(tagged),
-            "postRelease": post, "untagged": len(rows) - len(tagged),
-            "note": "" if len(tagged) == len(rows) else
-                    "%d 条未标 found_at，暂未计入分母" % (len(rows) - len(tagged))}
+        note = ("台账 %d 条里没有一条带可判的发现阶段（found_phase 为空、found_at 也不是阶段标签）："
+                "e 不可测，不许拿 stage 顶替" % total)
+        if misplaced:
+            note += ("；另有 %d 条的 found_at 里放的是时间戳——时间是发现时刻，不是发现阶段，"
+                     "既不当 post 也不当 pre" % len(misplaced))
+        return dict(base, e=None, note=note + "。" + hint)
+    partial = round(counts["post"] / tagged, 4)
+    if coverage < MIN_E_COVERAGE:
+        return dict(base, e=None, ePartial=partial,
+                    note="可判 %d/%d 条（覆盖 %.0f%% < %.0f%%）：e 只给参考值 %.4f，不进 H。%s"
+                         % (tagged, total, coverage * 100, MIN_E_COVERAGE * 100, partial, hint))
+    return dict(base, e=partial,
+                note="" if tagged == total else "%d 条未标发现阶段，未计入分母" % (total - tagged))
 
 
 def _git_exe() -> Optional[str]:

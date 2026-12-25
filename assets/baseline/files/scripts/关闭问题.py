@@ -6,13 +6,16 @@
 于是 `事后复盘.py` 的 `closed` 恒为 0、`blocking` 恒为真 —— 台账是累积的，
 几十条早已修完的历史问题会让「阻断自我迭代」永远亮红灯，门禁从此只剩噪声。
 
-用法:
-  关闭问题.py <项目根> <ID> [<ID> ...] --resolution "处置说明" [--dry-run]
-  关闭问题.py <项目根> --match 关键词 [--match 关键词] --resolution "..." [--dry-run]
-退出码: 0=至少关闭一条  2=参数错误或无匹配  3=匹配到但全部已是 closed（幂等，无改动）
+三种用法：
+  1) 精确关闭    关闭问题.py <项目根> <ID> [<ID>...] --resolution "处置说明" [--dry-run] [--strict]
+  2) 关键词关闭  关闭问题.py <项目根> --match 关键词 [--match ...] --resolution "..." [--dry-run]
+  3) 批量自动关  关闭问题.py <项目根> --auto [--apply]
+     只关 `--triage` 里「可关」那一档：**已有处置说明 且 说明了沉淀物**（用例/回归/规则/门禁/阈值）。
+     默认干跑；`--apply` 才写盘，写前先落 `.csiv/issues.jsonl.bak`。
+     这条护栏不是保守，是定律 7 的硬要求：没有沉淀的关闭只是把灯关掉，能力没长。
+     所以 `--auto` 永远不会关掉一条「连为什么关都没写」的条目——那种只能人来判。
 
-ID 算法与 `事后复盘.py` 完全一致（直接复用其 norm()），因此报告里看到的 ID
-可以原样粘过来关闭；同一内容被重复追加的多行会一起关闭。
+退出码: 0=有改动（或干跑列出计划）  2=参数错误/无匹配/台账缺失  3=匹配到但全部已关闭（幂等）
 """
 import argparse
 import importlib.util
@@ -102,9 +105,92 @@ def triage(proj):
             "jsonlCount": len(jset), "open": len(open_rows),
             "closable": closable, "needsAsset": needs_asset, "undecided": undecided,
             "onlyInJson": sorted(rset - jset), "onlyInJsonl": sorted(jset - rset),
-            "note": "只读：本报告不写任何文件；关闭动作目前作用于 issues.jsonl，度量统计读 issues.json",
-            "nextStep": "可关的那批：关闭问题.py <项目根> <ID...> --resolution \"...\"；"
+            "note": "只读：本报告不写任何文件；关闭动作同时作用于 issues.jsonl 与 issues.json",
+            "nextStep": "可关的那批：关闭问题.py <项目根> --auto --apply；"
                         "待补沉淀的补一句用例/规则/门禁；待判的逐条判断是否已修"}
+
+
+def _close(proj, pairs, dry_run, strict, tag=""):
+    """把 {id: resolution} 落到两本台账。返回 (payload, exit_code)。"""
+    jl = proj / ".csiv" / "issues.jsonl"
+    if not jl.exists():
+        return {"status": "error", "reason": "台账不存在: %s" % jl}, 2
+    retro = _load_retro()
+    wanted = set(pairs)
+    lines = jl.read_text(encoding="utf-8").splitlines()
+    out, hits, already, freshly = [], set(), 0, 0
+    for line in lines:
+        s = line.strip()
+        if not s:
+            out.append(line)
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            out.append(line)
+            continue
+        iid = retro.norm(obj, "issues.jsonl")["id"]
+        # 两套 ID 并存：norm id 是内容哈希（记录问题.py 产的行没有 id 字段），
+        # 项目侧手写的台账则自带 id。只认一种就会「triage 说有 3 条可关、--auto 一条也关不掉」。
+        key = iid if iid in wanted else (str(obj.get("id")) if str(obj.get("id")) in wanted else None)
+        if key is None:
+            out.append(line)
+            continue
+        hits.add(key)
+        if str(obj.get("status", "")).lower() == "closed":
+            already += 1
+            out.append(line)
+            continue
+        obj["status"] = "closed"
+        obj["resolution"] = pairs[key] or obj.get("resolution") or "（已修复，未写处置）"
+        obj["closed_at"] = utc()
+        freshly += 1
+        out.append(json.dumps(obj, ensure_ascii=False))
+    if not hits:
+        return {"status": "no-match", "reason": "没有匹配到任何问题（ID 或关键词）",
+                "matched": [], "tag": tag}, 2
+    payload = {"matched": sorted(hits), "closed_now": freshly, "already_closed": already,
+               "dry_run": dry_run, "tag": tag}
+    if freshly and strict:
+        weak = [i for i in hits if not asseted(pairs.get(i, ""))]
+        if weak:
+            return dict(payload, status="refused", weakResolution=weak,
+                        reason="--strict：处置说明未落到用例/规则/门禁/阈值（定律 7），拒绝关闭"), 3
+    if freshly and not all(asseted(pairs.get(i, "")) for i in hits):
+        payload["warn"] = ("部分处置说明未落到用例/规则/门禁/阈值（定律 7）：只修代码 = 白修，"
+                           "下次同类缺陷会换个样子回来")
+    if dry_run:
+        return dict(payload, status="dry-run"), 0
+    if not freshly:
+        return dict(payload, status="no-change"), 3
+    # 写前备份：一次批量关闭后要能退回。
+    bak = jl.with_suffix(".jsonl.bak")
+    bak.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8", newline="\n")
+    # newline="\n"：Windows 上 write_text 默认按 os.linesep 翻译，会把整本台账从 LF 改成 CRLF，
+    # 于是「关一条问题」的 diff 变成「全文件重写」（S112 实测 158 行全部变更）。
+    jl.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8", newline="\n")
+    # 双台账同步：度量.py 的 e/τ/d 读的是 issues.json，只改 jsonl 会让「关闭」
+    # 对 H 毫无影响——τ 永远算不出来，闭环增值率也永远是 0。这不是两个工具的问题，
+    # 是同一个事实被记在两个地方。关的时候两边一起关。
+    jp, jrows = _ledger_json(proj)
+    synced = []
+    if jrows:
+        for r in jrows:
+            rid = str(r.get("id"))
+            if rid in hits and str(r.get("status", "")).lower() != "closed":
+                r["status"] = "closed"
+                r["resolution"] = pairs.get(rid) or r.get("resolution") or "（已修复，未写处置）"
+                r["closed_at"] = utc()
+                synced.append(rid)
+        if synced:
+            doc = json.loads(jp.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                doc["issues"] = jrows
+            else:
+                doc = jrows
+            jp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                          encoding="utf-8", newline="\n")
+    return dict(payload, status="closed", syncedToJson=synced, backup=str(bak)), 0
 
 
 def main():
@@ -118,101 +204,67 @@ def main():
                     help="处置说明未沉淀为用例/规则时拒绝关闭（定律 7）")
     ap.add_argument("--triage", action="store_true",
                     help="只读：把未关闭项分成「可关 / 待补沉淀 / 待判」三档，不写盘")
+    ap.add_argument("--auto", action="store_true",
+                    help="批量关闭 triage 的「可关」那批（默认干跑，--apply 才写盘）")
+    ap.add_argument("--apply", action="store_true", help="配合 --auto 真正写盘（写前备份）")
     a = ap.parse_args()
+    proj = Path(a.project).resolve()
+
     if a.triage:
-        proj = Path(a.project).resolve()
         t = triage(proj)
         print(json.dumps(t, ensure_ascii=False, indent=2))
         return 0 if t.get("status") == "ok" else 2
+
+    if a.auto:
+        t = triage(proj)
+        if t.get("status") != "ok":
+            print(json.dumps(t, ensure_ascii=False))
+            return 2
+        pairs = {str(c["id"]): str(c.get("resolution") or "") for c in t["closable"]}
+        if not pairs:
+            print(json.dumps({"status": "nothing-closable", "open": t.get("open"),
+                              "needsAsset": len(t.get("needsAsset") or []),
+                              "undecided": len(t.get("undecided") or []),
+                              "note": "没有「处置已含沉淀」的条目：--auto 不会替你判断哪条已修；"
+                                      "先补 resolution（含用例/规则/门禁）再跑"},
+                             ensure_ascii=False))
+            return 3
+        out, code = _close(proj, pairs, not a.apply, False, tag="auto")
+        out["skipped"] = {"needsAsset": [c["id"] for c in t.get("needsAsset") or []],
+                          "undecided": [c["id"] for c in t.get("undecided") or []]}
+        print(json.dumps(out, ensure_ascii=False))
+        return code
+
     if not a.ids and not a.match:
-        print("用法: 关闭问题.py <项目根> <ID...> | --match 关键词 [--resolution 说明]", file=sys.stderr)
+        print("用法: 关闭问题.py <项目根> <ID...> | --match 关键词 | --auto "
+              "[--resolution 说明] [--dry-run] [--strict]", file=sys.stderr)
         return 2
-    proj = Path(a.project).resolve()
     jl = proj / ".csiv" / "issues.jsonl"
     if not jl.exists():
         print("RETRO ERROR 台账不存在: " + str(jl), file=sys.stderr)
         return 2
-
     retro = _load_retro()
-    wanted = set(a.ids)
-    lines = jl.read_text(encoding="utf-8").splitlines()
-    out, hits, already = [], [], 0
-    for line in lines:
+    wanted = {}
+    for line in jl.read_text(encoding="utf-8").splitlines():
         s = line.strip()
         if not s:
-            out.append(line)
             continue
         try:
             obj = json.loads(s)
         except Exception:
-            out.append(line)
             continue
         iid = retro.norm(obj, "issues.jsonl")["id"]
-        hit = iid in wanted or any(k and k in (obj.get("summary", "") + obj.get("detail", "")) for k in a.match)
-        if not hit:
-            out.append(line)
-            continue
-        if str(obj.get("status", "")).lower() == "closed":
-            already += 1
-            hits.append(iid)
-            out.append(line)
-            continue
-        obj["status"] = "closed"
-        obj["resolution"] = a.resolution or obj.get("resolution") or "（已修复，未写处置）"
-        obj["closed_at"] = utc()
-        hits.append(iid)
-        out.append(json.dumps(obj, ensure_ascii=False))
-    hits = sorted(set(hits))
-    if not hits:
+        body = (obj.get("summary", "") + obj.get("detail", ""))
+        if iid in a.ids or any(k and k in body for k in a.match):
+            wanted[iid] = a.resolution
+    if not wanted:
         print("RETRO ERROR 没有匹配到任何问题（ID 或关键词）", file=sys.stderr)
         return 2
-    freshly = 0
-    for ln in lines:
-        try:
-            o = json.loads(ln)
-        except Exception:
-            continue
-        if retro.norm(o, "issues.jsonl")["id"] in hits and str(o.get("status", "")).lower() != "closed":
-            freshly += 1
-    print(json.dumps({"matched": hits, "closed_now": freshly, "already_closed": already,
-                      "assetSink": asseted(a.resolution), "strict": a.strict,
-                      "dry_run": a.dry_run}, ensure_ascii=False))
-    if freshly and not asseted(a.resolution):
-        msg = ("WARN 处置说明未落到用例/规则/门禁/阈值（定律 7）：只修代码 = 白修，"
-               "下次同类缺陷会换个样子回来。")
-        if a.strict:
-            print("CLOSE REFUSED " + msg + " 补 --resolution 里的沉淀项后再关，或去掉 --strict 显式接受。",
-                  file=sys.stderr)
-            return 3
-        print(msg, file=sys.stderr)
-    if a.dry_run:
-        return 0
-    # newline="\n"：Windows 上 write_text 默认按 os.linesep 翻译，会把整本台账从 LF 改成 CRLF，
-    # 于是「关一条问题」的 diff 变成「全文件重写」（S112 实测 158 行全部变更）。
-    jl.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8", newline="\n")
-    # 双台账同步：度量.py 的 e/τ/d 读的是 issues.json，只改 jsonl 会让「关闭」
-    # 对 H 毫无影响——τ 永远算不出来，闭环增值率也永远是 0。这不是两个工具的问题，
-    # 是同一个事实被记在两个地方。关的时候两边一起关。
-    jp, jrows = _ledger_json(proj)
-    synced = []
-    if jrows:
-        targets = set(hits) | set(wanted)
-        for r in jrows:
-            if str(r.get("id")) in targets and str(r.get("status", "")).lower() != "closed":
-                r["status"] = "closed"
-                r["resolution"] = a.resolution or r.get("resolution") or "（已修复，未写处置）"
-                r["closed_at"] = utc()
-                synced.append(str(r.get("id")))
-        if synced:
-            doc = json.loads(jp.read_text(encoding="utf-8"))
-            if isinstance(doc, dict):
-                doc["issues"] = jrows
-            else:
-                doc = jrows
-            jp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
-                          encoding="utf-8", newline="\n")
-    print(json.dumps({"syncedToJson": synced}, ensure_ascii=False))
-    return 0 if freshly else 3
+    out, code = _close(proj, wanted, a.dry_run, a.strict, tag="manual")
+    print(json.dumps(out, ensure_ascii=False))
+    if out.get("warn"):
+        print("WARN " + out["warn"], file=sys.stderr)
+    return code
 
 
 if __name__ == "__main__":

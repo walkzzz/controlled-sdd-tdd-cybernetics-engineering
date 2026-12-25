@@ -79,7 +79,7 @@ def audit(matrix: Dict[str, Any], results: Dict[str, Any], root: Path) -> Dict[s
 
 
 _GAP_EMPTY_TALK = ("后续完善", "后续补充", "TODO", "todo", "待补充", "TBD", "以后再", "有空再")
-_GAP_SECTIONS = ("本机不可测", "未实现", "待拍板")
+_GAP_SECTIONS = ("本机不可测", "未实现", "待拍板", "已拍板")
 
 
 def _gaps(path: Path) -> Dict[str, Any]:
@@ -108,7 +108,8 @@ def _gaps(path: Path) -> Dict[str, Any]:
             section = s[3:].strip()
             fix_col = None
             if not any(k in section for k in _GAP_SECTIONS):
-                problems.append("小节「%s」不属于三类状态（本机不可测/未实现/待拍板）" % section)
+                problems.append("小节「%s」不属于四类状态（本机不可测/未实现/待拍板/已拍板）"
+                                % section)
             continue
         if not s.startswith("|"):
             continue

@@ -358,7 +358,10 @@
       ],
       "cases": [
         "MET-004",
-        "PAT-001"
+        "PAT-001",
+        "AUTO-001",
+        "AUTO-002",
+        "AUTO-003"
       ]
     },
     {
@@ -551,6 +554,23 @@
         "MUT-002",
         "MUT-003",
         "MUT-004"
+      ]
+    },
+    {
+      "id": "PHASE",
+      "kind": "口径",
+      "title": "found_at（发现时间）与 found_phase（发现阶段）分离：e 只认阶段，覆盖不足即不可测",
+      "impl": [
+        "scripts/度量.py",
+        "scripts/记录问题.py",
+        "scripts/补字段.py"
+      ],
+      "cases": [
+        "SEM-001",
+        "SEM-002",
+        "SEM-003",
+        "SEM-004",
+        "SEM-005"
       ]
     }
   ]

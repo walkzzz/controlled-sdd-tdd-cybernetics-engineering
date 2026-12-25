@@ -2376,12 +2376,14 @@ def test_backfill_fields():
         t = json.loads(tpl.read_text(encoding='utf-8'))
         r1 = run(f'{PY} {q(bf)} {q(p)} --json')
         g = json.loads(r1['stdout'])
-    rec('FIL-001', '补字段', '模板给全部 id，两字段一律 null（不预填、不批量）',
+    rec('FIL-001', '补字段', '模板给全部 id，三字段一律 null（found_at/closed_at/found_phase，不预填不批量）',
         r0['exit_code'] == 0 and set(t['fills']) == {'T-1', 'T-2'}
-        and all(v['found_at'] is None and v['closed_at'] is None for v in t['fills'].values())
-        and g['status'] == 'ok' and g['missing'] == {'found_at': 2, 'closed_at': 2},
+        and all(v['found_at'] is None and v['closed_at'] is None and v['found_phase'] is None
+                for v in t['fills'].values())
+        and g['status'] == 'ok'
+        and g['missing'] == {'found_at': 2, 'closed_at': 2, 'found_phase': 2},
         {'ids': sorted(t['fills']), 'missing': g['missing']},
-        expected='两 id、全 null、缺口 2/2', actual=str(g['missing']))
+        expected='两 id、三字段全 null、缺口 2/2/2', actual=str(g['missing']))
 
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)
@@ -2402,9 +2404,9 @@ def test_backfill_fields():
         r['exit_code'] == 0 and out['written'] == 2
         and row['found_at'] == '2026-11-30T10:00:00+08:00'
         and row['resolution'] == '已加回归用例'
-        and out['missingAfter'] == {'found_at': 1, 'closed_at': 1},
+        and out['missingAfter'] == {'found_at': 1, 'closed_at': 1, 'found_phase': 2},
         {'written': out['written'], 'missingAfter': out['missingAfter']},
-        expected='写 2 个字段、缺口降到 1/1', actual=str(out['written']))
+        expected='写 2 个字段、缺口降到 1/1/2', actual=str(out['written']))
 
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)
@@ -2472,7 +2474,10 @@ def test_theory_coverage():
     rows = [l for l in body.splitlines() if l.strip().startswith('|') and '---' not in l
             and '现状与证据' not in l and '理论依据' not in l]
     rec('COV-003', '理论覆盖', '缺口清单被统计进覆盖报告，且每条都有补齐条件',
-        kg.get('present') is True and kg.get('rows') == len(rows) and kg.get('rows', 0) >= 10
+        # 下限 4 不是「缺口应该这么多」，而是防「清单被悄悄掏空后报告一片绿」：
+        # v1.26 决断后缺口从 10 降到 6，若把下限写死成 10，以后每做对一件事都要改测试，
+        # 测试就会从「守卫」退化成「记账」。它守的是「别一条都没有」，不是「必须有多少」。
+        kg.get('present') is True and kg.get('rows') == len(rows) and kg.get('rows', 0) >= 4
         and all(l.rstrip().rstrip('|').split('|')[-1].strip() for l in rows),
         {'rows': kg.get('rows'), 'mdRows': len(rows)},
         expected='缺口行数与清单一致且每条有补齐条件', actual=str(kg.get('rows')))
@@ -2927,6 +2932,174 @@ def test_import_shadow():
         expected='无遮蔽', actual='无' if not problems else str(problems[:3]))
 
 
+def test_field_semantics():
+    """SEM-001..005：`found_at`（时间）与 `found_phase`（阶段）必须分开。
+
+    这是 v1.26 修掉的真缺陷：`记录问题.py` 往 found_at 里写阶段标签、`补字段.py` 按时间校验它，
+    同一个字段名两套语义；而 `CSIV_FOUND_AT` 的默认值是 pre-release，于是每条都被默认记成
+    「上线前发现」，`e` 被别人替你算成 0 —— 一个从不报警的指标。五条用例把口径钉死。
+    """
+    me = _load_script('度量.py')
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "status": "closed", "found_phase": "post-release",
+             "found_at": "2026-12-20T01:00:00Z"},
+            {"id": "B", "status": "open", "found_phase": "pre-release",
+             "found_at": "2026-12-20T02:00:00Z"}]})
+        got = me.derive_escape_rate(p)
+    rec('SEM-001', '度量', 'found_phase 优先：阶段与发现时间并存时 e=0.5，时间不污染分子',
+        got.get('e') == 0.5 and got.get('coverage') == 1.0
+        and got.get('misplacedTimeInFoundAt') == 0,
+        got, expected='e=0.5 / coverage=1.0 / misplaced=0',
+        actual='e=%s misplaced=%s' % (got.get('e'), got.get('misplacedTimeInFoundAt')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "status": "closed", "found_at": "2026-12-20T01:00:00Z"},
+            {"id": "B", "status": "open", "found_at": "2026-12-21T01:00:00Z"}]})
+        got2 = me.derive_escape_rate(p)
+    rec('SEM-002', '度量', 'found_at 只有时间戳时 e 不可测（旧版会把它当 pre-release 算成 0）',
+        got2.get('e') is None and got2.get('tagged') == 0
+        and got2.get('misplacedTimeInFoundAt') == 2 and '时间戳' in (got2.get('note') or ''),
+        got2, expected='e=null / misplaced=2 / note 点明时间≠阶段',
+        actual='e=%s misplaced=%s' % (got2.get('e'), got2.get('misplacedTimeInFoundAt')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r1 = run(f'{PY} {q(SKILL/"scripts"/"记录问题.py")} {q(p)} major VERIFY 少于等于号写错')
+        row1 = json.loads((p / '.csiv' / 'issues.jsonl').read_text(encoding='utf-8').splitlines()[0])
+        r2 = run(f'{PY} {q(SKILL/"scripts"/"记录问题.py")} {q(p)} major RELEASE 上线后炸了',
+                 env={'CSIV_FOUND_AT': 'post-release'})
+        row2 = json.loads((p / '.csiv' / 'issues.jsonl').read_text(encoding='utf-8').splitlines()[1])
+    rec('SEM-003', '记录', '不设 CSIV_FOUND_AT 时 found_phase 留空（不再默认 pre-release），给了才写',
+        r1['exit_code'] == 0 and row1.get('found_phase') is None
+        and len(str(row1.get('found_at'))) >= 19 and 'T' in str(row1.get('found_at'))
+        and r2['exit_code'] == 0 and row2.get('found_phase') == 'post-release',
+        {'default': row1, 'explicit': row2},
+        expected='默认 found_phase=null、found_at 为时间戳；显式给值才落 post-release',
+        actual='default=%r explicit=%r' % (row1.get('found_phase'), row2.get('found_phase')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "found_phase": "post-release"},
+            {"id": "B", "found_phase": "pre-release"},
+            {"id": "C", "found_phase": "pre-release"},
+            {"id": "D"},
+            {"id": "E"}]})
+        got4 = me.derive_escape_rate(p)
+    rec('SEM-004', '度量', '可判 3/5 条（覆盖 0.6 < 0.8）→ e=null，只给 ePartial 参考值',
+        got4.get('e') is None and got4.get('ePartial') == round(1 / 3, 4)
+        and got4.get('coverage') == 0.6,
+        got4, expected='e=null / ePartial≈0.3333 / coverage=0.6',
+        actual='e=%r ePartial=%r cov=%r' % (got4.get('e'), got4.get('ePartial'), got4.get('coverage')))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "summary": "x", "found_at": "2026-12-20T01:00:00Z"},
+            {"id": "B", "summary": "y"}]})
+        bf = _load_script('补字段.py')
+        tpl = bf.template(p)
+        dry = bf.mark_legacy(p, False)
+        done = bf.mark_legacy(p, True)
+        rows = json.loads((p / '.csiv' / 'issues.json').read_text(encoding='utf-8'))['issues']
+        bad = bf.validate({"fills": {"B": {"found_at": "post-release"}}})
+        bad2 = bf.validate({"fills": {"B": {"found_phase": "maybe"}}})
+        good = bf.validate({"fills": {"B": {"found_phase": "pre-release"}}})
+    rec('SEM-005', '补字段', 'found_phase 进模板与校验；legacy 标记只标来源不写时间；阶段塞进时间字段被拒',
+        all('found_phase' in v for v in tpl['fills'].values())
+        and dry['wouldMarkOrMarked']['legacy-unknown'] == 1 and done['status'] == 'marked'
+        and [r.get('found_at_source') for r in rows] == ['recorded', 'legacy-unknown']
+        and rows[1].get('found_at') is None
+        and bool(bad) and bool(bad2) and not good,
+        {'dry': dry, 'rows': rows, 'badPhaseInTime': bad, 'badPhase': bad2},
+        expected='模板含 found_phase；标记 recorded/legacy-unknown；时间字段拒收阶段标签',
+        actual='bad=%d rows=%s' % (len(bad), [r.get('found_at_source') for r in rows]))
+
+
+def test_auto_close():
+    """AUTO-001..003：批量自动关闭只能关「处置已含沉淀」的那批，且写前必须备份。
+
+    `--auto` 不是「把 open 都关掉」的图省事开关。它只接 triage 的「可关」档：
+    处置说明里必须写明沉淀到哪个用例/规则/门禁（定律 7），否则关闭只是把灯关掉。
+    没写处置的条目永远留在 open —— 那种只能人来判，工具没有立场替人决定。
+
+    台账形状照抄生产：issues.json 的 id 是 norm id（内容哈希），issues.jsonl 追加行没有 id。
+    `--auto` 必须能跨这两本对上同一条，否则「triage 说 3 条可关、--auto 一条也关不掉」。
+    """
+    retro = _load_script('事后复盘.py')
+
+    def seed(p):
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        cols = [{"severity": "major", "stage": "VERIFY", "summary": "已修并补用例", "detail": "",
+                 "status": "open", "resolution": "补 2 条用例 + 加门禁"},
+                {"severity": "major", "stage": "VERIFY", "summary": "没人管过", "detail": ""},
+                {"severity": "minor", "stage": "VERIFY", "summary": "只改代码", "detail": "",
+                 "resolution": "改了实现"}]
+        (p / '.csiv' / 'issues.jsonl').write_text(
+            '\n'.join(json.dumps(c, ensure_ascii=False) for c in cols) + '\n',
+            encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            dict(c, id=retro.norm(c, 'issues.jsonl')['id']) for c in cols]})
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        seed(p)
+        before = (p / '.csiv' / 'issues.jsonl').read_bytes()
+        r = run(f'{PY} {q(SKILL/"scripts"/"关闭问题.py")} {q(p)} --auto')
+        out = json.loads(r['stdout'])
+        same = (p / '.csiv' / 'issues.jsonl').read_bytes() == before
+    rec('AUTO-001', '关闭', '--auto 默认干跑：只列 1 条可关，台账字节不变',
+        r['exit_code'] == 0 and out.get('status') == 'dry-run' and out.get('closed_now') == 1
+        and len(out['skipped']['undecided']) == 1 and len(out['skipped']['needsAsset']) == 1
+        and same,
+        out, expected='dry-run / closed_now=1 / 台账字节不变',
+        actual='%s closed_now=%s same=%s' % (out.get('status'), out.get('closed_now'), same))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        seed(p)
+        r2 = run(f'{PY} {q(SKILL/"scripts"/"关闭问题.py")} {q(p)} --auto --apply')
+        o2 = json.loads(r2['stdout'])
+        bak = p / '.csiv' / 'issues.jsonl.bak'
+        r3 = run(f'{PY} {q(SKILL/"scripts"/"关闭问题.py")} {q(p)} --auto --apply')
+        o3 = json.loads(r3['stdout'])
+        # 必须在 with 内取：退出 with 时临时目录已被删，晚一步永远是 False
+        bak_ok = bak.exists()
+    rec('AUTO-002', '关闭', '--auto --apply 只关有沉淀的那条，写前落 .bak，再跑一次退 3（幂等）',
+        r2['exit_code'] == 0 and o2.get('closed_now') == 1 and len(o2.get('syncedToJson') or []) == 1
+        and bak_ok and r3['exit_code'] == 3
+        and o3.get('status') == 'nothing-closable',
+        {'apply': o2, 'again': [r3['exit_code'], o3.get('status')], 'backup': bak_ok},
+        expected='closed_now=1 / synced 1 条 / .bak 存在 / 重跑退 3',
+        actual='closed=%s again=%s bak=%s' % (o2.get('closed_now'), r3['exit_code'], bak_ok))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        seed(p)
+        run(f'{PY} {q(SKILL/"scripts"/"关闭问题.py")} {q(p)} --auto --apply')
+        js = {r['summary']: r for r in json.loads(
+            (p / '.csiv' / 'issues.json').read_text(encoding='utf-8'))['issues']}
+        jl = {}
+        for line in (p / '.csiv' / 'issues.jsonl').read_text(encoding='utf-8').splitlines():
+            if line.strip():
+                o = json.loads(line)
+                jl[o['summary']] = o
+    rec('AUTO-003', '关闭', '两本台账同步 closed 且带 closed_at；无处置的条目仍 open 不动',
+        js['已修并补用例'].get('status') == 'closed' and js['已修并补用例'].get('closed_at')
+        and js['没人管过'].get('status') != 'closed' and js['只改代码'].get('status') != 'closed'
+        and jl['已修并补用例'].get('status') == 'closed'
+        and jl['没人管过'].get('status') is None,
+        {'json': {k: v.get('status') for k, v in js.items()},
+         'jsonl': {k: v.get('status') for k, v in jl.items()}},
+        expected='已修并补用例=closed（带 closed_at）/ 其余仍 open',
+        actual=str({k: v.get('status') for k, v in js.items()}))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2967,6 +3140,8 @@ def main():
     test_quarantine()
     test_mutation()
     test_import_shadow()
+    test_field_semantics()
+    test_auto_close()
     test_line_endings()
     test_retro_close()
     test_exit_contract()
