@@ -1,0 +1,8 @@
+# 每次都重写的测试证据产物：进库只会让每次回归都产生噪声提交
+scripts/测试与证据/结果.json
+*.heal.tmp
+__pycache__/
+*.pyc
+# 发布包与本地台账不进技能仓库
+skills_publish/
+.csiv/

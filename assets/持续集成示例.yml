@@ -1,0 +1,16 @@
+name: 受控门禁
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  controlled-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 执行受控门禁
+        run: bash scripts/gate.sh M .
+      - name: 收集证据
+        if: always()
+        run: bash scripts/collect_evidence.sh 测试证据 "CI门禁" bash scripts/gate.sh M .

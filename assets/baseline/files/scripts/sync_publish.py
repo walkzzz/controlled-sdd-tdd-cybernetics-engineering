@@ -1,0 +1,796 @@
+#!/usr/bin/env python3
+"""CSIV SkillHub 版本同步与自动发布 CLI。
+
+【中】职责：
+  1) 调用时主动查询 SkillHub 远端最新版本；远端 > 本地时自动 `skillhub install --force`
+     升级并复验 heal/doctor。
+  2) 本地版本 > 远端时，先过 doctor/基线/全套回归门禁，重建基线、打包并自动发布。
+  3) 版本一致时保持不动；网络不可达时降级为本地继续，不阻断主流程。
+【英】Bidirectional SkillHub sync: auto-install newer remote releases on invocation,
+  auto-publish newer local releases after passing doctor/baseline/regression gates.
+【三级注释】@flow 调用即同步 → 门禁 → 安装或发布 → 复验；@see SKILL.md §零。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import hashlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SLUG = "@user_c9c99682/controlled-sdd-tdd-cybernetics-engineering"
+PUBLIC_SLUG = "controlled-sdd-tdd-cybernetics-engineering"
+SKILL_DIRNAME = "controlled-sdd-tdd-cybernetics-engineering"
+SKILLHUB_CLI = Path(os.environ.get("CSIV_SKILLHUB_CLI") or (Path.home() / ".skillhub" / "skills_store_cli.py"))
+RECEIPT_FILE = Path(os.environ.get("CSIV_RECEIPT_FILE")
+                    or (Path.home() / ".skillhub" / "csiv_publish_receipts.json"))
+SKILLHUB = shutil.which("skillhub") or str(Path.home() / ".local" / "bin" / "skillhub")
+WSL = shutil.which("wsl")
+
+
+def cli(args: List[str]) -> List[str]:
+    """【中】优先直调 SkillHub Python CLI（避开 Windows .CMD→WSL 包装在管道下的挂起）。"""
+    if SKILLHUB_CLI.exists():
+        return [sys.executable, str(SKILLHUB_CLI)] + args
+    return [SKILLHUB] + args
+VER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def log(msg: str) -> None:
+    """【中】向 stderr 输出人读进度，保证 stdout 始终是单份 JSON。"""
+    print(msg, file=sys.stderr, flush=True)
+
+
+def sh_path(path: Path, style: str = "msys") -> str:
+    """【中】Windows 路径转 POSIX：style=msys → /c/...；style=wsl → /mnt/c/...。"""
+    s = str(path)
+    if os.name == "nt":
+        m = re.match(r"^([A-Za-z]):[\\/](.*)$", s)
+        if m:
+            prefix = "/mnt/" if style == "wsl" else "/"
+            return prefix + m.group(1).lower() + "/" + m.group(2).replace("\\", "/")
+    return s.replace("\\", "/")
+
+
+def run(cmd: List[str], cwd: Optional[Path] = None, timeout: int = 600) -> Tuple[int, str, str]:
+    """【中】统一子进程执行器：捕获输出、超时记为非零，不向 stdout 泄漏子命令噪声。"""
+    try:
+        r = subprocess.run(cmd, cwd=str(cwd) if cwd else None, capture_output=True,
+                           text=True, encoding="utf-8", errors="replace", timeout=timeout)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 2, "", str(exc)
+
+
+def bash_runtime() -> Tuple[str, str]:
+    """【中】探测可用的 bash 运行时与盘符映射风格（msys /c 或 WSL /mnt/c），结果进程内缓存。"""
+    global _BASH_RT
+    if _BASH_RT is not None:
+        return _BASH_RT
+    probe = "/c/Users" if os.name == "nt" else "/tmp"
+    b = shutil.which("bash")
+    if b:
+        rc, _, _ = run([b, "-c", "test -d %s" % probe], timeout=20)
+        if rc == 0:
+            _BASH_RT = ("msys", b)
+            return _BASH_RT
+    if WSL:
+        rc, _, _ = run([WSL, "-d", "Ubuntu", "-u", "root", "bash", "-lc", "test -d /mnt/c/Users"], timeout=30)
+        if rc == 0:
+            _BASH_RT = ("wsl", WSL)
+            return _BASH_RT
+    _BASH_RT = ("msys", b or "bash")
+    return _BASH_RT
+
+
+_BASH_RT: Optional[Tuple[str, str]] = None
+
+
+def bash_call(script: Path, *args: str, cwd: Optional[Path] = None) -> Tuple[int, str, str]:
+    """【中】调用 .sh：按探测到的运行时做盘符映射与 POSIX 引号转义。"""
+    style, exe = bash_runtime()
+    conv = lambda a: sh_path(Path(a), style) if ("/" in a or "\\" in a) else a
+    parts = [shlex.quote(sh_path(script, style))] + [shlex.quote(conv(a)) for a in args]
+    line = "bash " + " ".join(parts)
+    if cwd:
+        line = "cd %s && %s" % (shlex.quote(sh_path(cwd, style)), line)
+    if style == "wsl":
+        return run([exe, "-d", "Ubuntu", "-u", "root", "bash", "-lc", line])
+    return run([exe, "-c", line])
+
+
+def parse_version(text: str) -> Optional[Tuple[int, int, int]]:
+    """【中】解析 x.y.z 语义版本三段整数；非法返回 None。"""
+    m = VER_RE.search(text or "")
+    return tuple(int(x) for x in m.groups()) if m else None  # type: ignore[return-value]
+
+
+def ver_str(v: Tuple[int, int, int]) -> str:
+    return "%d.%d.%d" % v
+
+
+def detect_skill_root(arg: Optional[str]) -> Path:
+    """【中】默认脚本上级目录即 Skill 根；支持显式覆盖以便测试隔离副本。"""
+    return Path(arg).resolve() if arg else Path(__file__).resolve().parent.parent
+
+
+def detect_install_dir(skill_root: Path) -> Path:
+    """【中】由 Skill 根反推 skillhub 安装根（兼容 @namespace/ 嵌套与扁平布局）。"""
+    parent = skill_root.parent
+    if parent.name.startswith("@") and parent.parent.exists():
+        return parent.parent
+    return parent
+
+
+def local_version(skill_root: Path) -> Tuple[Tuple[int, int, int], Dict[str, Any]]:
+    """【中】以 SKILL.md frontmatter 为准，与 _meta.json 交叉核对；不一致即报错早停。"""
+    meta_p = skill_root / "_meta.json"
+    skill_md = (skill_root / "SKILL.md").read_text(encoding="utf-8")
+    fm_block = skill_md.split("---", 2)[1] if skill_md.startswith("---") else ""
+    fm_ver = None
+    meta_ver = None
+    for line in fm_block.splitlines():
+        if line.startswith("version:"):
+            fm_ver = parse_version(line.split(":", 1)[1])
+        elif line.strip().startswith("version:") and fm_ver:
+            pass
+    meta_data: Dict[str, Any] = {}
+    if meta_p.exists():
+        try:
+            meta_data = json.loads(meta_p.read_text(encoding="utf-8"))
+            meta_ver = parse_version(str(meta_data.get("version", "")))
+        except (ValueError, OSError):
+            meta_ver = None
+    if fm_ver is None:
+        raise RuntimeError("SKILL.md 缺少合法顶层 version 字段")
+    if meta_ver is not None and meta_ver != fm_ver:
+        raise RuntimeError("版本元数据不一致: SKILL.md=%s _meta.json=%s" % (ver_str(fm_ver), ver_str(meta_ver)))
+    return fm_ver, {"frontmatter": ver_str(fm_ver), "meta": ver_str(meta_ver) if meta_ver else None,
+                    "publishedAt": meta_data.get("publishedAt")}
+
+
+def receipt_same_content(rcpt: Any, fingerprint: Optional[str]) -> Optional[bool]:
+    """【中】回执记录的内容指纹与当前内容是否同一份。None = 旧回执没有该字段，无法判定。
+
+    为什么必须能判定：只比「版本号 + versionId」时，同一版本号被另一条开发线用**不同内容**
+    占用（2026-12-24 实测：另一会话以 1.4.12 发布半成品），本机仍报
+    already-published-pending-review，人就会以为自己的改动已经上线。
+    """
+    if not rcpt or not fingerprint:
+        return None
+    old = rcpt.get("contentFingerprint")
+    if not old:
+        return None
+    return old == fingerprint
+
+
+_PKG_IGNORE_NAMES = ("__pycache__", "*.pyc", "*.heal.tmp", "skills_publish", ".csiv")
+_PKG_IGNORE_DIRS = ("scripts/测试与证据",)
+
+
+def pkg_excluded(rel: "Path") -> bool:
+    """【中】该相对路径是否不进包：目录类排除 + 名称类排除（测试证据是产物，不是技能内容）。
+
+    v1.4.16：`scripts/测试与证据/结果.json` 原先会被打进包，而它每跑一次回归就重写，
+    于是同一份技能内容每次打包字节数都不同（实测 186,887 → 187,189 B），
+    内容指纹随之抖动——「这份包是不是我发的」这个判据直接失效。
+    """
+    posix = rel.as_posix()
+    if any(posix == d or posix.startswith(d + "/") for d in _PKG_IGNORE_DIRS):
+        return True
+    if rel.name == "__pycache__" or rel.suffix in (".pyc",) or rel.name.endswith(".heal.tmp"):
+        return True
+    return "__pycache__" in rel.parts
+
+
+def pkg_ignore():
+    """【中】打包排除规则，单一定义：内容指纹与 zip 打包必须用同一套，否则指纹对不上包。"""
+    base = shutil.ignore_patterns(*_PKG_IGNORE_NAMES)
+
+    def _ignore(src: str, names: List[str]) -> set:
+        skip = set(base(src, names))
+        for n in names:
+            if pkg_excluded(Path(n)) or (Path(src) / n).as_posix().endswith(tuple(_PKG_IGNORE_DIRS)):
+                skip.add(n)
+        return skip
+
+    return _ignore
+
+
+def content_fingerprint(skill_root: Path) -> Tuple[str, int, int]:
+    """【中】按「实际会进包的文件」算内容指纹：sha256(相对路径 + 文件 sha256 序列)，返回 (指纹, 文件数, 字节数)。
+
+    与 stage_and_pack 内的累加口径完全一致，所以它代表的就是「上传上去的那份内容」，
+    而不是「磁盘上碰巧有的东西」——两者在存在排除项时会不同。
+    """
+    h = hashlib.sha256()
+    n = total = 0
+    for p in sorted(skill_root.rglob("*")):
+        rel = p.relative_to(skill_root)
+        if not p.is_file() or pkg_excluded(rel):
+            continue
+        data = p.read_bytes()
+        h.update(rel.as_posix().encode() + b"\0" + hashlib.sha256(data).digest())
+        n += 1
+        total += len(data)
+    return h.hexdigest(), n, total
+
+
+def load_receipt() -> Optional[Dict[str, Any]]:
+    """【中】读取本机最近一次成功发布回执，避免审核索引滞后期间重复发布同版本。"""
+    if not RECEIPT_FILE.exists():
+        return None
+    try:
+        return json.loads(RECEIPT_FILE.read_text(encoding="utf-8")).get(SLUG)
+    except (ValueError, OSError):
+        return None
+
+
+def receipt_matches(rcpt: Any, local: Tuple[int, int, int], local_meta: Dict[str, Any]) -> bool:
+    """【中】判断「本机已成功发布该版本、等待审核」，用于避免重复提交。
+
+    2026-12-24 修复：原先还要求 `rcpt.local_publishedAt == _meta.publishedAt`，
+    但 publishedAt 由平台回执/CLI 在发布过程中改写，回执记的是改写**前**的值，
+    两者正常流程下就不相等 —— 于是每次 auto 都判定「没发过」，对着同一个版本反复提交。
+    现在只认「版本号相同 + 有 versionId」这个事实，时间戳仅作记录不再作判据。
+    """
+    if not rcpt:
+        return False
+    if parse_version(str(rcpt.get("version", ""))) != local:
+        return False
+    if not rcpt.get("versionId"):
+        return False
+    return True
+
+
+def save_receipt(published: Dict[str, Any], published_at: Any,
+                 pack_info: Optional[Dict[str, Any]] = None,
+                 skill_root: Optional[Path] = None) -> None:
+    """【中】记录成功发布回执：版本 + versionId + **内容指纹** + 上传来源 + 最近 10 条历史。
+
+    v1.4.15：回执从「只记版本」升级为「记清是哪一份内容、从哪个目录发的」。
+    动机是 2026-12-24 的三次翻车：① 同版本号被别人发布了不同内容，本机却报「已发布」；
+    ② 事后只能靠回执文件 mtime 猜是哪个会话发的；③ 版本号空转（内容没变只改号）无从发现。
+    """
+    try:
+        data = json.loads(RECEIPT_FILE.read_text(encoding="utf-8")) if RECEIPT_FILE.exists() else {}
+    except (ValueError, OSError):
+        data = {}
+    info = pack_info or {}
+    entry: Dict[str, Any] = {
+        "version": published.get("version"), "versionId": published.get("versionId"),
+        "reviewStatus": published.get("reviewStatus"), "local_publishedAt": published_at,
+        "contentFingerprint": info.get("contentFingerprint"),
+        "fileCount": info.get("fileCount"),
+        # zipBytes 曾误存「解压后内容字节数」（实测 390,773 vs 实际包 182,260），
+        # 字段名与含义不符比缺字段更坏；现在字节两分清：contentBytes 内容字节，zipBytes 压缩包大小。
+        "contentBytes": info.get("contentBytes"), "zipBytes": info.get("zipBytes"),
+        "uploadedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "uploadedFrom": str(skill_root) if skill_root else None,
+    }
+    prev_hist = [h for h in (data.get(SLUG, {}).get("history") or []) if isinstance(h, dict)]
+    # 历史条目必须是 entry 的**副本**：直接把 entry 放进 hist 再赋给 entry["history"]
+    # 会造出自引用环，json.dumps 当场报 "Circular reference detected"
+    # （2026-12-25 实测：平台已发布成功，本地回执却写不下去，状态变成 error）。
+    hist = [h for h in prev_hist if h.get("version") != entry["version"]][-9:] + [dict(entry)]
+    entry["history"] = hist
+    data[SLUG] = entry
+    RECEIPT_FILE.parent.mkdir(parents=True, exist_ok=True)
+    RECEIPT_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def remote_version(override: Optional[str] = None, timeout: int = 40) -> Tuple[Optional[Tuple[int, int, int]], str]:
+    """【中】查询 SkillHub 远端版本；override 供离线/模拟测试；失败返回 (None, 原因)。"""
+    if override:
+        v = parse_version(override)
+        return (v, "override") if v else (None, "invalid override: %s" % override)
+    if not SKILLHUB_CLI.exists() and not Path(SKILLHUB).exists() and not shutil.which("skillhub"):
+        return None, "skillhub CLI 缺失"
+    rc, out, err = run(cli(["search", PUBLIC_SLUG, "--json"]), timeout=timeout)
+    if rc != 0:
+        return None, "skillhub search rc=%d: %s" % (rc, (err or out).strip()[:200])
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        for item in data.get("results", []):
+            if item.get("slug") == SLUG or item.get("publicSlug") == PUBLIC_SLUG:
+                v = parse_version(str(item.get("version", "")))
+                return (v, "skillhub search") if v else (None, "远端版本不可解析")
+    return None, "远端未找到 %s" % SLUG
+
+
+def doctor_check(skill_root: Path, project_root: Path, heal: bool = True) -> Tuple[bool, str]:
+    """【中】执行 doctor；非 0 时按硬规则先 --heal 再复验。"""
+    doctor = skill_root / "scripts" / "doctor.sh"
+    rc, out, err = bash_call(doctor, str(project_root), cwd=project_root)
+    text = (out + err).strip()
+    if rc == 0:
+        return True, text
+    if heal:
+        rc2, out2, err2 = bash_call(doctor, str(project_root), "--heal", cwd=project_root)
+        if rc2 == 0:
+            return True, (text + "\n" + out2 + err2).strip()
+        return False, (text + "\n" + out2 + err2).strip()
+    return False, text
+
+
+def heal_verify(skill_root: Path) -> Tuple[int, str]:
+    """【中】基线一致性检查（0=一致/仅漂移，非 0=缺失或损坏）。"""
+    rc, out, err = bash_call(skill_root / "scripts" / "heal.sh", "verify", cwd=skill_root)
+    return rc, (out + err).strip()
+
+
+def suite_check(skill_root: Path) -> Tuple[bool, str]:
+    """【中】运行技能全套回归；本地 Python 缺 PyYAML 时自动回退 WSL Python。"""
+    suite = skill_root / "scripts" / "运行全套测试.py"
+    attempts: List[Tuple[str, List[str], Optional[Path]]] = [
+        ("local-python3", [sys.executable, str(suite)], skill_root),
+    ]
+    if WSL:
+        wsl_root = sh_path(skill_root, "wsl")
+        attempts.append(("wsl-python3", [
+            WSL, "-d", "Ubuntu", "-u", "root", "bash", "-lc",
+            "cd %s && CSIV_SKILL=%s python3 scripts/运行全套测试.py" % (
+                shlex.quote(wsl_root), shlex.quote(wsl_root)),
+        ], None))
+    last = ""
+    for label, cmd, cwd in attempts:
+        rc, out, err = run(cmd, cwd=cwd, timeout=900)
+        tail = (out + err).strip().splitlines()[-1:] or [""]
+        last = "%s rc=%d %s" % (label, rc, tail[0][:200])
+        if rc == 0 and '"critical_pass": true' in out:
+            return True, last
+    return False, "回归门禁失败: " + last
+
+
+def bump_version(skill_root: Path, old: Tuple[int, int, int], kind: str) -> Tuple[int, int, int]:
+    """【中】按 patch/minor/major 递增版本号并同步 SKILL.md/_meta.json/doctor/套件。"""
+    major, minor, patch = old
+    if kind == "patch":
+        new = (major, minor, patch + 1)
+    elif kind == "minor":
+        new = (major, minor + 1, 0)
+    elif kind == "major":
+        new = (major + 1, 0, 0)
+    else:
+        raise ValueError("unknown bump kind: %s" % kind)
+    old_s, new_s = ver_str(old), ver_str(new)
+    short_new = "%d.%d" % (major, minor) if kind == "patch" else "%d.%d" % new[:2]
+
+    def edit_bytes(path: Path, fn) -> None:
+        """【中】按字节改写以保留原换行符（Windows 文本模式会把 LF 转成 CRLF 破坏 .sh）。"""
+        raw = path.read_bytes()
+        path.write_bytes(fn(raw))
+
+    def bump_skill_md(b: bytes) -> bytes:
+        # 兼容 LF/CRLF：按行首锚定替换 frontmatter 的 metadata.version 与顶层 version
+        b = re.sub(rb'(?m)^(  version: )\d+\.\d+\.\d+',
+                   lambda m: m.group(1) + new_s.encode(), b, count=1)
+        return re.sub(rb'(?m)^(version: )\d+\.\d+\.\d+',
+                      lambda m: m.group(1) + new_s.encode(), b, count=1)
+    edit_bytes(skill_root / "SKILL.md", bump_skill_md)
+    p = skill_root / "_meta.json"
+    d = json.loads(p.read_bytes().decode("utf-8"))
+    d["version"] = new_s
+    d["publishedAt"] = int(time.time() * 1000)
+    p.write_bytes((json.dumps(d, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    edit_bytes(skill_root / "scripts" / "doctor.sh", lambda b: re.sub(
+        rb'echo "== CSIV doctor v\d+\.\d+ ', ('echo "== CSIV doctor v%s ' % short_new).encode(), b, count=1))
+    edit_bytes(skill_root / "scripts" / "运行全套测试.py", lambda b: b.replace(
+        ("'skill_version': '%s'" % old_s).encode(), ("'skill_version': '%s'" % new_s).encode(), 1))
+    return new
+
+
+def changelog_for(skill_root: Path, version: str) -> str:
+    """【中】从 变更记录.md 提取对应版本小节，缺省给出自动发布说明。"""
+    p = skill_root / "变更记录.md"
+    if p.exists():
+        lines = p.read_text(encoding="utf-8").splitlines()
+        head = "## v" + version
+        for i, line in enumerate(lines):
+            if line.startswith(head):
+                block = [line.strip()]
+                for nxt in lines[i + 1:i + 9]:
+                    if nxt.startswith("## "):
+                        break
+                    if nxt.strip():
+                        block.append(nxt.strip())
+                return "；".join(block)[:900]
+    return "v%s：本地更新自动发布（doctor/基线/全套回归门禁通过）" % version
+
+
+def stage_and_pack(skill_root: Path, out_zip: Path) -> Tuple[bool, Dict[str, Any]]:
+    """【中】暂存干净副本并用 Python zipfile 打包（强制 UTF-8 标志，兼容 skillhub install 解压）。
+
+    v1.4.2 实测：WSL Info-ZIP 未置通用位 0x800，Python zipfile 按 CP437 解码会把
+    「自愈.py」等中文名解成乱码导致安装后 doctor FAIL；故以平台安装器为准，统一 Python 打包。
+
+    v1.4.15：顺带在打包过程中累加内容指纹（口径同 content_fingerprint），
+    这样「回执记的指纹」与「真正上传的包」天然一致，不需要事后再猜。
+    """
+    ignore = pkg_ignore()
+    h = hashlib.sha256()
+    n = total = 0
+    with tempfile.TemporaryDirectory(prefix="csiv_publish_") as tmp:
+        staging = Path(tmp) / SKILL_DIRNAME
+        shutil.copytree(skill_root, staging, ignore=ignore)
+        out_zip.parent.mkdir(parents=True, exist_ok=True)
+        import zipfile
+        with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(staging.rglob("*")):
+                if not p.is_file():
+                    continue
+                rel = p.relative_to(staging)
+                arc = p.relative_to(tmp).as_posix()
+                data = p.read_bytes()
+                h.update(rel.as_posix().encode() + b"\0" + hashlib.sha256(data).digest())
+                n += 1
+                total += len(data)
+                zi = zipfile.ZipInfo(arc)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                if any(ord(c) > 127 for c in arc):
+                    zi.flag_bits |= 0x800  # UTF-8 文件名标志
+                z.writestr(zi, data)
+        # 自检：用 Python zipfile 解码全部条目，确保中文名无乱码
+        with zipfile.ZipFile(out_zip) as z:
+            names = z.namelist()
+            for required in ["SKILL.md", "scripts/doctor.sh", "scripts/自愈.py",
+                             "scripts/sync_publish.py", "assets/baseline/MANIFEST.json"]:
+                if SKILL_DIRNAME + "/" + required not in names:
+                    return False, {"desc": "打包自检失败：缺少 %s" % required}
+        return True, {"desc": "Python zipfile(UTF-8) %d bytes" % out_zip.stat().st_size,
+                      "contentFingerprint": h.hexdigest(), "fileCount": n,
+                      "contentBytes": total, "zipBytes": out_zip.stat().st_size}
+
+
+def do_publish(skill_root: Path, project_root: Path, version: Tuple[int, int, int],
+               dry_run: bool, skip_suite: bool) -> Dict[str, Any]:
+    """【中】发布门禁链：doctor → 基线重建 → verify/integrity → 回归 → dry-run → 发布 → 远端复核。
+
+    基线重建必须先于回归：本地更新（含本脚本自身）会改变 SKILL.md/脚本哈希，
+    若先跑回归，HEAL/DOC 用例会因旧基线必然失败（v1.4.1 实测）。
+    """
+    v_s = ver_str(version)
+    gates: Dict[str, Any] = {}
+    ok, out = doctor_check(skill_root, project_root)
+    gates["doctor_before"] = "pass" if ok else "fail"
+    if not ok:
+        return {"action": "publish", "status": "blocked", "reason": "doctor 未通过",
+                "detail": out[-800:], "gates": gates}
+    rc, out = heal_verify(skill_root)
+    gates["heal_verify_before"] = "pass" if rc in (0, 3) else "fail"
+    if rc not in (0, 3):
+        return {"action": "publish", "status": "blocked", "reason": "基线文件缺失或损坏",
+                "detail": out[-800:], "gates": gates}
+    rc, out, err = bash_call(skill_root / "scripts" / "heal.sh", "snapshot", "--force", cwd=skill_root)
+    if rc != 0:
+        return {"action": "publish", "status": "blocked", "reason": "重建基线失败",
+                "detail": (out + err)[-800:], "gates": gates}
+    rc, out = heal_verify(skill_root)
+    gates["heal_verify_after"] = "pass" if rc == 0 else "fail"
+    if rc != 0:
+        return {"action": "publish", "status": "blocked", "reason": "重建基线后 verify 非 0",
+                "detail": out[-800:], "gates": gates}
+    rc, integ, _ = bash_call(skill_root / "scripts" / "heal.sh", "integrity", "--json", cwd=skill_root)
+    gates["integrity"] = integ.strip()[:400]
+    ok, out = doctor_check(skill_root, project_root)
+    gates["doctor_after"] = "pass" if ok else "fail"
+    if not ok:
+        return {"action": "publish", "status": "blocked", "reason": "重建基线后 doctor 未通过",
+                "detail": out[-800:], "gates": gates}
+    if not skip_suite:
+        ok, out = suite_check(skill_root)
+        gates["suite"] = "pass" if ok else "fail"
+        if not ok:
+            return {"action": "publish", "status": "blocked", "reason": "技能全套回归未通过",
+                    "detail": out[-800:], "gates": gates}
+
+    # 发布前自审：回执脏（版本回退、空转、字节不符）时，先把账理清再发，
+    # 否则新条目会叠在一份已经不可信的历史上，事后无从分辨哪条是真的。
+    audit_before = audit_release(skill_root)
+    gates["audit_before"] = audit_before.get("status")
+    if audit_before.get("status") == "audit-fail":
+        return {"action": "publish", "status": "blocked-audit-fail", "version": v_s,
+                "reason": "发布链自审未通过，先修复回执再发布（清单见 audit.failed）",
+                "audit": audit_before, "gates": gates}
+
+    out_dir = skill_root.parent.parent / "skills_publish" if skill_root.parent.name.startswith("@") else skill_root.parent / "skills_publish"
+    out_zip = out_dir / ("%s-%s.zip" % (SKILL_DIRNAME, v_s))
+    ok, pack_info = stage_and_pack(skill_root, out_zip)
+    if not ok:
+        return {"action": "publish", "status": "blocked", "reason": "打包失败",
+                "detail": pack_info.get("desc", ""), "gates": gates}
+    gates["package"] = pack_info.get("desc")
+    fp = pack_info.get("contentFingerprint")
+    # 版本号空转检测：内容与历史某次发布逐字节相同，则本次只是改了个号（2026-12-24 实测
+    # 远端 1.4.14 与 1.4.13 内容完全一致），必须在结果里说出来，否则「发了一版」等于没发。
+    prev_hist = (load_receipt() or {}).get("history") or []
+    same_as = next((h.get("version") for h in reversed(prev_hist)
+                    if isinstance(h, dict) and h.get("contentFingerprint") == fp), None)
+
+    cmd = cli(["publish", str(out_zip), "--version", v_s,
+               "--changelog", changelog_for(skill_root, v_s), "--json"])
+    if dry_run:
+        cmd.append("--dry-run")
+    rc, out, err = run(cmd, timeout=300)
+    if rc != 0:
+        return {"action": "publish", "status": "failed", "reason": "skillhub publish 失败",
+                "detail": (out + err)[-1200:], "zip": str(out_zip), "gates": gates}
+    published = None
+    for line in out.splitlines():
+        if line.strip().startswith("{"):
+            try:
+                published = json.loads(line.strip())
+            except ValueError:
+                pass
+    if dry_run:
+        return {"action": "publish", "status": "dry-run", "version": v_s,
+                "zip": str(out_zip), "gates": gates, "published": published}
+    # 发布响应是权威回执；search 索引在 reviewStatus=pending 期间可能滞后，仅作参考。
+    remote_after, how = remote_version()
+    ok_resp = isinstance(published, dict) and published.get("ok") is True and published.get("version") == v_s
+    if not ok_resp:
+        return {"action": "publish", "status": "verify-failed", "version": v_s,
+                "remote_after": ver_str(remote_after) if remote_after else None,
+                "detail": out[-800:], "zip": str(out_zip), "gates": gates}
+    save_receipt(published, local_version(skill_root)[1].get("publishedAt"), pack_info, skill_root)
+    # 发布后自审：此时回执已含新条目，验证「记下来的」与「真上传的」确实自洽。
+    # 包已上传，失败不能回滚，只能把状态标红——但绝不允许静默通过。
+    audit_after = audit_release(skill_root)
+    gates["audit_after"] = audit_after.get("status")
+    review = published.get("reviewStatus")
+    res = {"action": "publish",
+           "status": "published-pending-review" if review == "pending" else "published",
+           "version": v_s, "review_status": review,
+           "content_fingerprint": fp, "file_count": pack_info.get("fileCount"),
+           "remote_index": ver_str(remote_after) if remote_after else None,
+           "remote_index_note": "索引尚未刷新（审核中属正常）" if remote_after != version else "索引已同步",
+           "zip": str(out_zip), "gates": gates, "published": published,
+           "audit": audit_after}
+    if audit_after.get("status") == "audit-fail":
+        res["status"] = "published-audit-fail"
+        res["reason"] = ("包已上传（versionId=%s），但发布后自审未通过：%s —— 回执不可信，"
+                         "后续判断不要采信本机回执"
+                         % (published.get("versionId"), audit_after.get("failed")))
+    if same_as:
+        res["content_unchanged_since"] = same_as
+        res["warning"] = ("本版本与 %s 内容逐字节相同，只是版本号变了："
+                          "这种空转版本会让「发了什么」失去信号" % same_as)
+    return res
+
+
+def do_upgrade(skill_root: Path, project_root: Path, remote: Tuple[int, int, int],
+               dry_run: bool) -> Dict[str, Any]:
+    """【中】远端较新时自动安装并复验基线/doctor。"""
+    cur, _ = local_version(skill_root)
+    l_s, r_s = ver_str(cur), ver_str(remote)
+    if dry_run:
+        return {"action": "upgrade", "status": "dry-run", "from": l_s, "to": r_s,
+                "command": cli(["install", SLUG, "--dir", str(detect_install_dir(skill_root)), "--force"])}
+    install_dir = detect_install_dir(skill_root)
+    rc, out, err = run(cli(["install", SLUG, "--dir", str(install_dir), "--force", "--json"]), timeout=300)
+    if rc != 0:
+        return {"action": "upgrade", "status": "failed", "from": l_s, "to": r_s,
+                "detail": (out + err)[-1200:]}
+    new_ver, _ = local_version(skill_root)
+    if new_ver != remote:
+        return {"action": "upgrade", "status": "verify-failed", "from": l_s, "to": r_s,
+                "actual": ver_str(new_ver), "detail": (out + err)[-800:]}
+    ok_d, out_d = doctor_check(skill_root, project_root)
+    rc_h, out_h = heal_verify(skill_root)
+    status = "upgraded" if (ok_d and rc_h == 0) else "upgraded-with-warning"
+    return {"action": "upgrade", "status": status, "from": l_s, "to": ver_str(new_ver),
+            "install_dir": str(install_dir), "doctor": "pass" if ok_d else "fail",
+            "heal_verify": "pass" if rc_h == 0 else "fail",
+            "hint": "升级完成，请重新读取新版本 SKILL.md 后继续执行",
+            "detail": (out_d if not ok_d else out_h)[-600:]}
+
+
+def audit_release(skill_root: Path) -> Dict[str, Any]:
+    """【中】离线审计发布链：不联网，只核本机回执自洽与版本链完整性。
+
+    动机（2026-12-25）：审核链比本地发布链慢三四拍（索引还停在 1.4.15，本地已发到 1.4.18），
+    平台详情接口又只给 `latestVersion`、不给 versionId，于是「以前到底发过什么、
+    是不是空转版本、有没有号被回退」在远端完全查不到 —— 只能靠本机回执自证。
+    没有审计时，回执是一堆只写不读的字段；有了审计，它才能当证据用。
+    """
+    rcpt = load_receipt()
+    local, _ = local_version(skill_root)
+    findings: List[Dict[str, Any]] = []
+
+    def add(cid: str, ok: bool, detail: str) -> None:
+        findings.append({"check": cid, "ok": bool(ok), "detail": detail})
+
+    if not rcpt:
+        return {"action": "audit", "status": "audit-no-receipt",
+                "note": "本机无发布回执，无可审计事实（首次发布后自动具备）",
+                "findings": []}
+
+    top_v = parse_version(str(rcpt.get("version", "")))
+    # 本地可以领先回执（升了版还没发），但不该落后：落后说明目录被回退过，回执比代码新
+    add("AUD-1", top_v is not None and local >= top_v,
+        "回执顶层版本 %s vs 本地 %s（本地领先=有未发布改动，合格；落后=目录被回退）"
+        % (rcpt.get("version"), ver_str(local)))
+
+    hist = [h for h in (rcpt.get("history") or []) if isinstance(h, dict)] or [rcpt]
+    vers = [parse_version(str(h.get("version", ""))) for h in hist]
+    vers_ok = [v for v in vers if v]
+    mono = len(vers_ok) < 2 or all(vers_ok[i] < vers_ok[i + 1] for i in range(len(vers_ok) - 1))
+    add("AUD-2", mono, "历史版本序列 %s 必须严格递增（回退即版本号被抢注或回滚）"
+        % [ver_str(v) for v in vers_ok])
+
+    ids = [h.get("versionId") for h in hist if h.get("versionId")]
+    add("AUD-3", len(ids) == len(set(ids)), "versionId 必须互不相同：%s" % ids)
+
+    seen: Dict[str, Any] = {}
+    dup: List[List[Any]] = []
+    for h in hist:
+        fp = h.get("contentFingerprint")
+        if not fp:
+            continue
+        if fp in seen and seen[fp] != h.get("version"):
+            dup.append([seen[fp], h.get("version")])
+        seen.setdefault(fp, h.get("version"))
+    add("AUD-4", not dup, "内容指纹重复的版本对（空转版本）: %s" % (dup or "无"))
+
+    zb, cb = rcpt.get("zipBytes"), rcpt.get("contentBytes")
+    add("AUD-5", isinstance(zb, int) and zb > 0 and (not isinstance(cb, int) or cb >= zb),
+        "zipBytes=%s / contentBytes=%s（zipBytes 必须是压缩包字节，且不大于内容字节）" % (zb, cb))
+
+    # 与 do_publish 用同一套目录与命名规则：原先按 SLUG 拼（含 "/"）去 glob，
+    # 永远匹配不到，AUD-6 于是「没跑过却报合格」—— 又一个自造的假检查。
+    out_dir = skill_root.parent.parent / "skills_publish" if skill_root.parent.name.startswith("@") \
+        else skill_root.parent / "skills_publish"
+    zips = sorted(out_dir.glob("%s-%s.zip" % (SKILL_DIRNAME, rcpt.get("version"))))
+    if zips:
+        actual = zips[-1].stat().st_size
+        add("AUD-6", actual == zb, "磁盘包 %s = %d B vs 回执 zipBytes=%s" % (zips[-1].name, actual, zb))
+    else:
+        add("AUD-6", True, "本机无该版本 zip 留存（%s），跳过磁盘核对，不计为失败" % out_dir)
+
+    failed = [f["check"] for f in findings if not f["ok"]]
+    return {"action": "audit", "status": "audit-pass" if not failed else "audit-fail",
+            "version": rcpt.get("version"), "versionId": rcpt.get("versionId"),
+            "local": ver_str(local), "findings": findings, "failed": failed,
+            "note": "本机自证；平台侧不提供逐版本 versionId，跨端核对需 skillhub install --force 比对"}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CSIV SkillHub 双向版本同步（调用即检查远端 / 更新即自动发布）")
+    ap.add_argument("--mode", choices=["auto", "check", "upgrade", "publish", "audit"], default="auto")
+    ap.add_argument("--skill-root", default=None, help="Skill 根目录（默认脚本上级目录）")
+    ap.add_argument("--project-root", default=".", help="doctor 检查的项目根目录")
+    ap.add_argument("--remote-version", default=None, help="覆盖远端版本查询（离线/测试）")
+    ap.add_argument("--auto-bump", choices=["none", "patch", "minor", "major"], default="none",
+                    help="本地内容相对基线漂移且版本持平时，自动递增版本再发布")
+    ap.add_argument("--dry-run", action="store_true", help="仅输出计划，不安装/不发布")
+    ap.add_argument("--force-publish", action="store_true", help="忽略本机发布回执，强制重发同一版本")
+    ap.add_argument("--skip-suite", action="store_true", help="仅用于测试：跳过技能回归门禁")
+    ap.add_argument("--json", action="store_true", help="stdout 只输出单行 JSON")
+    args = ap.parse_args()
+
+    skill_root = detect_skill_root(args.skill_root)
+    project_root = Path(args.project_root).resolve()
+    local, local_meta = local_version(skill_root)
+    # audit 是离线自证：不查远端，避免把「网络可达性」混进发布链证据
+    remote, remote_src = (None, "audit 离线模式") if args.mode == "audit" \
+        else remote_version(args.remote_version)
+    res: Dict[str, Any] = {
+        "skill": SLUG, "mode": args.mode, "local": ver_str(local),
+        "remote": ver_str(remote) if remote else None, "remote_source": remote_src,
+        "local_meta": local_meta, "skill_root": str(skill_root),
+    }
+    try:
+        if args.mode == "audit":
+            res.update(audit_release(skill_root))
+        elif args.mode == "check":
+            if remote is None:
+                res.update(action="check", status="offline")
+            elif remote > local:
+                res.update(action="check", status="upgrade-available", target=ver_str(remote))
+            elif local > remote:
+                res.update(action="check", status="publish-available", target=ver_str(local))
+            else:
+                res.update(action="check", status="up-to-date")
+        elif args.mode == "upgrade":
+            if remote is None:
+                res.update(action="upgrade", status="offline")
+            elif remote <= local:
+                res.update(action="upgrade", status="not-needed")
+            else:
+                res.update(do_upgrade(skill_root, project_root, remote, args.dry_run))
+        elif args.mode == "publish":
+            if remote is not None and local <= remote:
+                if args.auto_bump != "none":
+                    fp_now, _, _ = content_fingerprint(skill_root)
+                    last = (load_receipt() or {})
+                    hist = last.get("history") or [last]
+                    if hist and hist[-1].get("contentFingerprint") == fp_now:
+                        res.update(action="publish", status="no-content-change",
+                                   reason="本地内容与最近一次已发布版本逐字节相同，只落后版本号；"
+                                          "升版只会产生空转版本，故不发布",
+                                   last_published=hist[-1].get("version"),
+                                   content_fingerprint=fp_now)
+                    else:
+                        new = bump_version(skill_root, local, args.auto_bump)
+                        res["local"] = ver_str(new)
+                        local = new
+                        res.update(do_publish(skill_root, project_root, new, args.dry_run, args.skip_suite))
+                else:
+                    res.update(action="publish", status="not-needed",
+                               reason="本地版本不高于远端；需先递增 version 或使用 --auto-bump")
+            else:
+                rcpt = None if args.force_publish else load_receipt()
+                if receipt_matches(rcpt, local, local_meta):
+                    fp_now, nfiles, _ = content_fingerprint(skill_root)
+                    same = receipt_same_content(rcpt, fp_now)
+                    if same is False:
+                        res.update(action="publish", status="same-version-different-content",
+                                   version=ver_str(local), receipt=rcpt,
+                                   local_content_fingerprint=fp_now,
+                                   receipt_content_fingerprint=rcpt.get("contentFingerprint"),
+                                   note="同一版本号在远端已被不同内容占用（平台会 409 VERSION_EXISTS）；"
+                                        "不要重发，先升版本号：--auto-bump patch")
+                    else:
+                        res.update(action="publish", status="already-published-pending-review",
+                                   version=ver_str(local), receipt=rcpt,
+                                   content_matches_receipt=same, local_content_fingerprint=fp_now,
+                                   note=("本机已有该版本成功回执且内容指纹一致；审核索引刷新前不重复发布，"
+                                         "--force-publish 可强制")
+                                   if same else
+                                   ("本机已有该版本回执，但是旧格式（无内容指纹），无法判定远端那份内容是否同一份；"
+                                    "要确认请先 skillhub install --force 到临时目录比对"))
+                else:
+                    res.update(do_publish(skill_root, project_root, local, args.dry_run, args.skip_suite))
+        else:  # auto
+            if remote is None:
+                ok, out = doctor_check(skill_root, project_root)
+                res.update(action="auto", status="offline-continue-local",
+                           doctor="pass" if ok else "fail")
+            elif remote > local:
+                res.update(do_upgrade(skill_root, project_root, remote, args.dry_run))
+            elif local > remote:
+                rcpt = None if args.force_publish else load_receipt()
+                if receipt_matches(rcpt, local, local_meta):
+                    ok, _ = doctor_check(skill_root, project_root)
+                    fp_now, _, _ = content_fingerprint(skill_root)
+                    same = receipt_same_content(rcpt, fp_now)
+                    res.update(action="auto",
+                               status="same-version-different-content" if same is False
+                               else "already-published-pending-review",
+                               version=ver_str(local), receipt=rcpt,
+                               content_matches_receipt=same, doctor="pass" if ok else "fail")
+                else:
+                    res.update(do_publish(skill_root, project_root, local, args.dry_run, args.skip_suite))
+            else:
+                ok, _ = doctor_check(skill_root, project_root)
+                res.update(action="auto", status="up-to-date", doctor="pass" if ok else "fail")
+    except Exception as exc:
+        res.update(status="error", error=str(exc))
+        print(json.dumps(res, ensure_ascii=False))
+        return 2
+    print(json.dumps(res, ensure_ascii=False))
+    if res.get("status") in ("error", "failed", "blocked", "verify-failed",
+                             "same-version-different-content",
+                             "blocked-audit-fail", "published-audit-fail"):
+        return 1
+    if res.get("status") == "audit-fail":
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
