@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""度量：把测试系统理论第 6/11 章落成可执行的状态向量与健康度计算。
+
+理论口径（`references/system-theory.md`）：
+    S(t) = (p, cΔ, d, e, τ, tfb, f)
+    p̂=p, ĉ=cΔ, d̂=min(d/10,1), ê=min(e/0.20,1), τ̂=min(τ/72,1), t̂=min(tfb/60,1), f̂=min(f/0.05,1)
+    H = 0.15·p̂ + 0.25·ĉ − 0.15·d̂ − 0.25·ê − 0.10·τ̂ − 0.05·t̂ − 0.05·f̂
+    分级：H ≥ 0.18 健康；0.10 ≤ H < 0.18 观察；H < 0.10 预警。
+
+两条纪律是本脚本存在的理由（都来自真实翻车）：
+1. **缺失不等于 0**。`cΔ` 拿不到时按 0 算，H 会从 0.3791 掉到 0.15（cann.mbt 台账 ISS-…-8e573ea8），
+   从此预警线永远红，人也就再也不看它。缺数据只能「沿用最近有效值并标注 carriedFrom」，
+   没有历史值就 `H=null` + `status=insufficient-data`。
+2. **口径不同源就不许比**。cΔ 的分母必须与覆盖率工具的排除面一致，
+   否则「发布提交被判硬约束失败」这类假红会反复发生（台账 ISS-…-5eddeeac）。
+
+用法：
+    python3 scripts/度量.py <项目根> --input m.json            # 只算
+    python3 scripts/度量.py <项目根> --input m.json --write    # 追加进 .csiv/metrics.json
+    python3 scripts/度量.py <项目根> --report                  # 由 metrics.json 出周报
+退出码：0 正常；3 预警（H < 0.10）或缺数据；2 参数/输入错误。
+"""
+from __future__ import annotations
+
+import argparse
+import io
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+# ---- 理论常量：改这里等于改口径，必须同时改 references/system-theory.md ----
+W = {"p": 0.15, "c": 0.25, "d": 0.15, "e": 0.25, "tau": 0.10, "tfb": 0.05, "f": 0.05}
+SCALE = {"d": 10.0, "e": 0.20, "tau": 72.0, "tfb": 60.0, "f": 0.05}
+BAND_HEALTHY, BAND_WATCH = 0.18, 0.10
+
+# 附录 B.1 阈值建议（按风险类型）
+THRESHOLDS = {
+    "internal": {"name": "内部工具 / 低风险", "c": 0.60, "e": 0.15, "tfb": 15.0, "f": 0.05},
+    "b2b": {"name": "B2B SaaS / 中风险", "c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02},
+    "financial": {"name": "金融 / 基础设施 / 高风险", "c": 0.90, "e": 0.03, "tfb": 5.0, "f": 0.01},
+}
+
+ALIASES = {
+    "p": ("p", "pass_rate", "passRate", "通过率"),
+    "c": ("c", "cdelta", "c_delta", "cΔ", "diff_coverage", "diffCoverage", "变更覆盖率"),
+    "d": ("d", "defect_density", "defectDensity", "缺陷密度"),
+    "e": ("e", "escape_rate", "escapeRate", "逃逸率"),
+    "tau": ("tau", "τ", "mttr", "MTTR", "修复时长"),
+    "tfb": ("tfb", "feedback_minutes", "feedbackMinutes", "反馈时长"),
+    "f": ("f", "flaky_rate", "flakyRate", "Flaky率", "不稳定用例率"),
+}
+
+LABELS = {"p": "通过率 p", "c": "变更覆盖率 cΔ", "d": "缺陷密度 d/千行",
+          "e": "逃逸率 e", "tau": "MTTR τ/小时", "tfb": "反馈时长 tfb/分钟",
+          "f": "Flaky 率 f"}
+
+
+def _utf8_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+def utcnow() -> str:
+    import time
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def pick(raw: Dict[str, Any], key: str) -> Optional[float]:
+    """按别名取值；显式 None / 空串 / 'n/a' 都算「没有数据」，不当 0。"""
+    for alias in ALIASES[key]:
+        if alias in raw:
+            v = raw[alias]
+            if v is None:
+                return None
+            if isinstance(v, bool):
+                continue
+            if isinstance(v, str):
+                s = v.strip().lower()
+                if s in ("", "na", "n/a", "null", "none", "-", "—"):
+                    return None
+                try:
+                    return float(s.rstrip("%")) / (100.0 if s.endswith("%") else 1.0)
+                except ValueError:
+                    return None
+            if isinstance(v, (int, float)):
+                # 百分数口径容错：通过率/覆盖率/逃逸率/FLAKY 写 96 表示 96%
+                if key in ("p", "c", "e", "f") and float(v) > 1.0:
+                    return float(v) / 100.0
+                return float(v)
+    return None
+
+
+def norm(key: str, v: Optional[float]) -> Optional[float]:
+    if v is None:
+        return None
+    if key in ("p", "c"):
+        return max(0.0, min(1.0, v))
+    return max(0.0, min(1.0, v / SCALE[key]))
+
+
+def compute(raw: Dict[str, Any], carried: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """算 H 与分级。`carried` 是最近一次有效测量，只在缺项时沿用并标注。"""
+    carried = carried or {}
+    values: Dict[str, Optional[float]] = {k: pick(raw, k) for k in W}
+    used: Dict[str, Dict[str, Any]] = {}
+    missing: List[str] = []
+    for k in W:
+        v = values[k]
+        if v is None and carried.get(k) is not None:
+            v = float(carried[k])
+            used[k] = {"value": v, "carriedFrom": carried.get("week") or carried.get("at") or "previous"}
+        elif v is None:
+            missing.append(k)
+        values[k] = v
+    if "p" in missing or "e" in missing:
+        # 通过率与逃逸率是 H 的骨架项：缺任一项，H 不成立，也不许用 0 冒充。
+        return {"status": "insufficient-data", "H": None, "missing": missing,
+                "values": values, "carried": used,
+                "hint": "补 p（通过率）与 e（逃逸率）后再算；理论 11.4：不把「无数据」填成 0"}
+    total_w = sum(W[k] for k in W if values[k] is not None)
+    H = 0.0
+    for k in W:
+        w = W[k]
+        if values[k] is None:
+            continue  # 权重按可用项重新归一，避免变相把缺失当 0
+        nv = norm(k, values[k])
+        sign = 1.0 if k in ("p", "c") else -1.0
+        H += sign * (w / total_w) * (nv or 0.0)
+    band = "healthy" if H >= BAND_HEALTHY else ("watch" if H >= BAND_WATCH else "alert")
+    return {"status": "ok", "H": round(H, 4), "band": band, "values": values,
+            "missing": missing, "carried": used, "weightRenormalized": total_w < 1.0,
+            "weightsUsed": {k: round(W[k] / total_w, 4) for k in W if values[k] is not None}}
+
+
+def control_actions(m: Dict[str, Any], risk: str) -> List[Dict[str, str]]:
+    """第 7.1 节控制律：只看观测到的偏差，给出带依据的动作。"""
+    th = THRESHOLDS[risk]
+    v, acts = m["values"], []
+    e, c, tfb, f = v.get("e"), v.get("c"), v.get("tfb"), v.get("f")
+
+    def add(cond: bool, action: str, basis: str) -> None:
+        if cond:
+            acts.append({"action": action, "basis": basis})
+
+    add(e is not None and e > th["e"],
+        "提高 cΔ 阈值 + 增加集成层用例 + 对逃逸缺陷启动 RCA",
+        "控制律①（定律 6 逃逸守恒）：e=%.3f > 阈值 %.2f" % (e or 0, th["e"]))
+    add(c is not None and c < th["c"],
+        "补变更分支的断言用例，而不是刷全量历史覆盖率",
+        "控制律②（定律 3）：cΔ=%.2f < 阈值 %.2f" % (c or 0, th["c"]))
+    add(tfb is not None and tfb > th["tfb"],
+        "分层执行：单测秒级、接口回归合入级、E2E 夜间；拆小流水线",
+        "控制律④（定律 1 反馈延迟）：tfb=%.0f min > 阈值 %.0f" % (tfb or 0, th["tfb"]))
+    add(f is not None and f > th["f"],
+        "Flaky 用例隔离到 quarantine 区并限期修复，超 5% 冻结新增 E2E",
+        "控制律⑤（定律 5 信噪比）：f=%.3f > 阈值 %.3f" % (f or 0, th["f"]))
+    if m.get("band") == "alert":
+        acts.append({"action": "本周不做新特性扩量，先按上式收紧；两周后再评估",
+                     "basis": "H=%.4f < %.2f 预警线" % (m["H"], BAND_WATCH)})
+    if not acts:
+        acts.append({"action": "维持现状，阈值不动（连续两周 H 上升才允许小幅放宽）",
+                     "basis": "全部指标在阈值内，H=%.4f" % (m["H"] or 0)})
+    return acts
+
+
+def goodhart_check(m: Dict[str, Any], risk: str) -> Dict[str, Any]:
+    """覆盖率与通过率都很漂亮、逃逸率却偏高 → 疑似「只执行不断言」的僵尸用例。"""
+    th = THRESHOLDS[risk]
+    p, c, e = m["values"].get("p"), m["values"].get("c"), m["values"].get("e")
+    suspect = (p is not None and p >= 0.95 and c is not None and c >= th["c"]
+               and e is not None and e > th["e"])
+    return {"suspect_zombie_tests": bool(suspect),
+            "note": ("p、cΔ 双高而 e 超阈值：按定律 3，先抽样变异测试验断言有效性（MS ≥ 60%），"
+                     "再谈提高覆盖率") if suspect else "无 Goodhart 迹象"}
+
+
+def threshold_gaps(m: Dict[str, Any], risk: str) -> List[Dict[str, Any]]:
+    th = THRESHOLDS[risk]
+    out = []
+    for k, sign in (("c", ">="), ("e", "<="), ("tfb", "<="), ("f", "<=")):
+        v = m["values"].get(k)
+        if v is None:
+            out.append({"metric": LABELS[k], "value": None, "threshold": th[k],
+                        "ok": None, "note": "无数据"})
+            continue
+        ok = v >= th[k] if sign == ">=" else v <= th[k]
+        out.append({"metric": LABELS[k], "value": v, "threshold": th[k],
+                    "ok": ok, "note": "" if ok else "越界"})
+    return out
+
+
+def loop_value_rate(project: Path) -> Dict[str, Any]:
+    """定律 7 闭环增值：已关闭的问题里，有多少真的沉淀成用例/规则/门禁/阈值。"""
+    p = project / ".csiv" / "issues.json"
+    if not p.exists():
+        return {"rate": None, "closed": 0, "asseted": 0, "note": "没有 .csiv/issues.json"}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"rate": None, "closed": 0, "asseted": 0, "note": "issues.json 不可解析"}
+    items = data.get("issues") or []
+    closed = [i for i in items if str(i.get("status")) == "closed"]
+    pat = re.compile(r"用例|回归|规则|门禁|阈值|检查器|用例钉住")
+    asseted = [i for i in closed if pat.search(str(i.get("resolution") or ""))]
+    rate = round(len(asseted) / len(closed), 4) if closed else None
+    note = "无已关闭问题，闭环增值率不可测" if not closed else (
+        "闭环增值率偏低：关闭了问题却没沉淀成用例/规则，按定律 7 等于白修" if rate is not None and rate < 0.5
+        else "闭环增值良好")
+    return {"rate": rate, "closed": len(closed), "asseted": len(asseted), "note": note}
+
+
+def load_history(project: Path) -> Dict[str, Any]:
+    p = project / ".csiv" / "metrics.json"
+    if not p.exists():
+        return {"schema": 1, "history": []}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("history"), list):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"schema": 1, "history": []}
+
+
+def write_metrics(project: Path, entry: Dict[str, Any]) -> Path:
+    csiv = project / ".csiv"
+    csiv.mkdir(parents=True, exist_ok=True)
+    doc = load_history(project)
+    doc.setdefault("history", []).append(entry)
+    doc["history"] = doc["history"][-52:]
+    doc["latest"] = entry
+    doc["schema"] = 1
+    path = csiv / "metrics.json"
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8", newline="\n")
+    return path
+
+
+def week_report(project: Path, risk: str) -> str:
+    doc = load_history(project)
+    hist = doc.get("history") or []
+    if not hist:
+        return "# 度量周报\n\n没有 .csiv/metrics.json 历史，先用 `--input` + `--write` 采一次数。\n"
+    cur = hist[-1]
+    prev = hist[-2] if len(hist) > 1 else None
+    th = THRESHOLDS[risk]
+
+    def fmt(v, nd=3):
+        return "—" if v is None else (("%." + str(nd) + "f") % v)
+
+    lines = ["# 度量周报 · %s" % (cur.get("week") or cur.get("at", "")), "",
+             "| 字段 | 口径 | 本周 | 上周 | 数据来源 |", "|---|---|---|---|---|"]
+    rows = [("p 通过率", "通过 ÷ 执行（跳过不计）", fmt(cur.get("p"), 2), fmt((prev or {}).get("p"), 2), "CI 用例结果"),
+            ("cΔ 变更覆盖率", "覆盖行 ÷ 变更行", fmt(cur.get("c"), 2), fmt((prev or {}).get("c"), 2), "覆盖率工具 diff"),
+            ("d 缺陷密度", "缺陷 ÷ 千行", fmt(cur.get("d"), 1), fmt((prev or {}).get("d"), 1), "缺陷系统"),
+            ("e 逃逸率", "上线后缺陷 ÷ 总缺陷", fmt(cur.get("e"), 2), fmt((prev or {}).get("e"), 2), "缺陷系统"),
+            ("τ MTTR", "P0/P1 修复时长均值（h）", fmt(cur.get("tau"), 1), fmt((prev or {}).get("tau"), 1), "工单时间戳"),
+            ("tfb 反馈时长", "PR → 结果（min）", fmt(cur.get("tfb"), 1), fmt((prev or {}).get("tfb"), 1), "CI 日志"),
+            ("f Flaky 率", "重跑不一致 ÷ 总数", fmt(cur.get("f"), 3), fmt((prev or {}).get("f"), 3), "重跑记录"),
+            ("H 健康度", "11.3 归一化公式", fmt(cur.get("H"), 4), fmt((prev or {}).get("H"), 4), "计算"),
+            ("分级", "0.18 健康 / 0.10 观察", str(cur.get("band")), str((prev or {}).get("band")), "计算")]
+    for r in rows:
+        lines.append("| %s | %s | %s | %s | %s |" % r)
+    lines += ["", "本周干预（阈值 / 规则 / 用例变更）：%s" % (cur.get("interventions") or "无记录"), "",
+              "阈值档位：%s（cΔ ≥ %.2f、e ≤ %.2f、tfb ≤ %.0f min、f ≤ %.3f）"
+              % (th["name"], th["c"], th["e"], th["tfb"], th["f"]), "",
+              "> 两条硬要求：每个数字可下钻到具体构建/PR/缺陷单；每条干预带依据（引用定律或控制律编号）。", ""]
+    return "\n".join(lines)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _utf8_stdio()
+    ap = argparse.ArgumentParser(description="测试系统状态向量 S(t) 与健康度 H 计算")
+    ap.add_argument("project", help="项目根目录")
+    ap.add_argument("--input", help="本次观测 JSON（可 - 表示 stdin）")
+    ap.add_argument("--write", action="store_true", help="把本次结果追加进 .csiv/metrics.json")
+    ap.add_argument("--report", action="store_true", help="生成/打印度量周报")
+    ap.add_argument("--risk", default="b2b", choices=sorted(THRESHOLDS), help="风险档位，决定阈值表")
+    ap.add_argument("--week", help="统计周（ISO，如 2026-W52）")
+    args = ap.parse_args(argv)
+
+    project = Path(args.project).resolve()
+    if not project.is_dir():
+        print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project}, ensure_ascii=False))
+        return 2
+
+    if args.report and not args.input:
+        text = week_report(project, args.risk)
+        out = project / ".csiv" / "周报.md"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8", newline="\n")
+        print(text)
+        return 0
+
+    if not args.input:
+        print(json.dumps({"status": "error", "reason": "需要 --input（观测 JSON）或 --report"}, ensure_ascii=False))
+        return 2
+    try:
+        raw_text = sys.stdin.read() if args.input == "-" else Path(args.input).read_text(encoding="utf-8")
+        raw = json.loads(raw_text)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"status": "error", "reason": "观测 JSON 不可解析: %s" % exc}, ensure_ascii=False))
+        return 2
+    if not isinstance(raw, dict):
+        print(json.dumps({"status": "error", "reason": "观测 JSON 必须是对象"}, ensure_ascii=False))
+        return 2
+
+    doc = load_history(project)
+    last = None
+    for entry in reversed(doc.get("history") or []):
+        if entry.get("H") is not None:
+            last = entry
+            break
+    m = compute(raw, last)
+    result: Dict[str, Any] = {"status": m["status"], "risk": args.risk,
+                              "thresholds": THRESHOLDS[args.risk], "measured_at": utcnow(),
+                              "week": args.week, "H": m["H"], "band": m.get("band"),
+                              "values": m["values"], "missing": m["missing"],
+                              "carried": m["carried"],
+                              "weightsUsed": m.get("weightsUsed"),
+                              "weightRenormalized": m.get("weightRenormalized", False)}
+    if m["status"] == "ok":
+        result["thresholdGaps"] = threshold_gaps(m, args.risk)
+        result["controls"] = control_actions(m, args.risk)
+        result["goodhart"] = goodhart_check(m, args.risk)
+    else:
+        result["hint"] = m.get("hint")
+    result["loopValue"] = loop_value_rate(project)
+
+    if args.write and m["status"] == "ok":
+        entry = {"at": result["measured_at"], "week": args.week, "risk": args.risk,
+                 "H": m["H"], "band": m["band"]}
+        entry.update({k: m["values"].get(k) for k in W})
+        result["written"] = str(write_metrics(project, entry))
+
+    print(json.dumps(result, ensure_ascii=False))
+    if m["status"] != "ok":
+        return 3
+    return 3 if m.get("band") == "alert" else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

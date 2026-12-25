@@ -1530,6 +1530,118 @@ def test_version_claim():
         actual=f"{first['status']}/{held['status']}/{held_other['status']}/{takeover['status']}/{rele['status']}")
 
 
+def _load_script(name):
+    spec = importlib.util.spec_from_file_location("csiv_" + name.replace('.py', ''), SKILL / 'scripts' / name)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _wj(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding='utf-8', newline='\n')
+
+
+def test_metrics_theory():
+    """MET-001..004：度量脚本必须与理论算例逐个数字对上，且不许把「无数据」当 0。
+
+    用理论 §11.3 的两组真实算例做黄金值：第 1 周 H=0.184（健康）、第 4 周 H=0.065（预警）。
+    如果权重或归一化分母被谁顺手改了，这两条会立刻红 —— 这正是「代码与理论不许分叉」的执行方式。
+    """
+    m = _load_script('度量.py')
+    w1 = {"p": 0.96, "c": 0.82, "d": 3.1, "e": 0.07, "tau": 9, "tfb": 8, "f": 0.012}
+    r1 = m.compute(w1)
+    rec('MET-001', '度量', '理论 §11.3 第 1 周算例 H = 0.184（健康）',
+        r1['status'] == 'ok' and abs(r1['H'] - 0.184) <= 0.0005 and r1['band'] == 'healthy',
+        {'H': r1['H'], 'band': r1['band'], 'weights': r1.get('weightsUsed')},
+        expected='H≈0.1838 / healthy', actual=str(r1['H']))
+
+    w4 = {"p": 0.94, "c": 0.71, "d": 3.6, "e": 0.12, "tau": 14, "tfb": 11, "f": 0.021}
+    r4 = m.compute(w4)
+    acts = m.control_actions(r4, 'b2b')
+    joined = ' | '.join(a['action'] for a in acts)
+    rec('MET-002', '度量', '理论 §11.3 第 4 周算例 H = 0.065（预警）并触发对应控制律',
+        r4['status'] == 'ok' and abs(r4['H'] - 0.065) <= 0.0006 and r4['band'] == 'alert'
+        and 'RCA' in joined and '分层执行' in joined,
+        {'H': r4['H'], 'band': r4['band'], 'actions': joined[:160]},
+        expected='H≈0.0649 / alert / 含逃逸率 RCA 与 tfb 分层动作',
+        actual=str(r4['H']))
+
+    miss = m.compute({"p": 0.97, "c": 0.9, "tfb": 6})
+    carried = m.compute({"p": 0.96, "c": None, "d": 3.1, "e": 0.07, "tau": 9, "tfb": 8, "f": 0.012},
+                        {"week": '2026-W51', 'c': 0.82})
+    rec('MET-003', '度量', '缺数据不得当 0：缺 e 判 insufficient-data；缺 cΔ 沿用历史并标 carriedFrom',
+        miss['status'] == 'insufficient-data' and miss['H'] is None and 'e' in miss['missing']
+        and carried['status'] == 'ok' and abs(carried['H'] - 0.1838) <= 0.001
+        and carried['carried'].get('c', {}).get('carriedFrom') == '2026-W51',
+        {'missing_H': miss['H'], 'missing_list': miss['missing'],
+         'carried_H': carried['H'], 'carried_meta': carried['carried']},
+        expected='缺 e -> H=null；缺 cΔ -> 沿用 0.82 且标注 carriedFrom',
+        actual=f"H={miss['H']} carried={carried['H']}")
+
+    gh = m.goodhart_check(m.compute({"p": 0.99, "c": 0.9, "d": 3, "e": 0.18, "tau": 9, "tfb": 8,
+                                     "f": 0.012}), 'b2b')
+    with tempfile.TemporaryDirectory() as d:
+        proj = Path(d)
+        _wj(proj / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "status": "closed", "resolution": "已由 REL-009 用例钉住"},
+            {"id": "B", "status": "closed", "resolution": "改了代码"},
+            {"id": "C", "status": "open", "resolution": ""}]})
+        lv = m.loop_value_rate(proj)
+    rec('MET-004', '度量', 'Goodhart 嫌疑可判 + 闭环增值率（定律 7）按 resolution 实测',
+        gh['suspect_zombie_tests'] is True and lv['rate'] == 0.5 and lv['closed'] == 2
+        and lv['asseted'] == 1,
+        {'goodhart': gh['suspect_zombie_tests'], 'loop': lv},
+        expected='p/cΔ 双高 + e 超阈值 -> 嫌疑；2 条关闭中 1 条沉淀 -> 0.5',
+        actual=f"gh={gh['suspect_zombie_tests']} rate={lv['rate']}")
+
+
+def test_maturity_gate_fit():
+    """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。
+
+    自动探测宁可判缺，因为「自称 M4」正是定律 4 最典型的失效前兆。三条用例分别钉住：
+    ① M2 上阻断门禁 = 被绕过（退出 3）；② 四层齐 + 阻断 = M4 有效；③ 申报项标 source=declared。
+    """
+    mo = _load_script('成熟度.py')
+    with tempfile.TemporaryDirectory() as d:
+        proj = Path(d)
+        (proj / 'docs').mkdir(parents=True)
+        (proj / 'docs' / '准出判据.md').write_text("# 准出\n- 变更覆盖率 ≥ 80%\n- tfb ≤ 10 分钟\n",
+                                                  encoding='utf-8', newline='\n')
+        _wj(proj / '.csiv' / 'state.json', {"gate_mode": "block"})
+        a = mo.assess(proj)
+    rec('MAT-001', '成熟度', '只有 L1 却上阻断门禁 -> M2 判「被绕过」',
+        a['level'] == 'M2' and a['gate_fit'] == '被绕过' and a['gate_strength'] == 'block',
+        {'level': a['level'], 'fit': a['gate_fit'], 'layers': {k: v['present'] for k, v in a['layers'].items()}},
+        expected='M2 / 被绕过', actual=f"{a['level']}/{a['gate_fit']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        proj = Path(d)
+        (proj / 'docs').mkdir(parents=True)
+        (proj / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n", encoding='utf-8', newline='\n')
+        _wj(proj / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-18T00:00:00Z", "H": 0.18}, {"at": "2026-12-25T00:00:00Z", "H": 0.2}]})
+        _wj(proj / '.csiv' / 'state.json', {"gate_mode": "block", "gate_hits": {"blocked": 3, "false": 0}})
+        _wj(proj / '.csiv' / 'issues.json', {"issues": [
+            {"id": "A", "status": "closed", "resolution": "新增 2 条回归用例 + 1 条门禁规则"}]})
+        b = mo.assess(proj)
+    rec('MAT-002', '成熟度', '四层证据齐 + 阻断门禁 -> M4 适配有效',
+        b['level'] == 'M4' and b['gate_fit'] == '有效',
+        {'level': b['level'], 'fit': b['gate_fit'], 'samples': b['layers']['L2']['samples']},
+        expected='M4 / 有效', actual=f"{b['level']}/{b['gate_fit']}")
+
+    with tempfile.TemporaryDirectory() as d:
+        proj = Path(d)
+        (proj / 'docs').mkdir(parents=True)
+        (proj / 'docs' / '准出判据.md').write_text("- tfb ≤ 10 分钟\n", encoding='utf-8', newline='\n')
+        c = mo.assess(proj, {"L3": "alarm"})
+    rec('MAT-003', '成熟度', '申报的门禁模式可计入，但必须标 source=declared',
+        c['gate_strength'] == 'alarm' and c['layers']['L3'].get('source') == 'declared'
+        and c['level'] in ('M2', 'M3'),
+        {'gate': c['gate_strength'], 'source': c['layers']['L3'].get('source'), 'level': c['level']},
+        expected='alarm + declared', actual=f"{c['gate_strength']}/{c['layers']['L3'].get('source')}")
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -1548,6 +1660,8 @@ def main():
     test_doc_numbering()
     test_failure_evidence()
     test_version_claim()
+    test_metrics_theory()
+    test_maturity_gate_fit()
     test_license_terms()
     test_line_endings()
     test_retro_close()

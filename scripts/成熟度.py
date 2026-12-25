@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""成熟度：按理论第 9 章给系统定级，并按定律 4 检查门禁强度是否适配。
+
+为什么必须能自动定级：定律 4「门禁适配定律」——门禁强度超过成熟度就会被绕过而失效。
+在 M2 就上 M4 的自适应阻断，只会得到形同虚设的规则；反之 M4 还在跑告警态，
+等于把已知缺陷放进流水线。定级与适配都必须看**证据**，不能自报。
+
+四层证据（L1–L4）只认可核对的事实：
+  L1 规范层：项目内有准出判据文件（`docs/准出判据.md` / `.csiv/exit-criteria.md`），且含数字阈值
+  L2 观测层：`.csiv/metrics.json` 有 H 非 null 的测量
+  L3 决策层：`.csiv/state.json` 记录门禁模式（`gate_mode`: alarm/block）与拦截统计
+  L4 进化层：`.csiv/issues.json` 有已关闭问题，且 resolution 落到用例/规则/门禁/阈值
+
+用法：python3 scripts/成熟度.py <项目根> [--json]
+退出码：0 适配；3 门禁强度与成熟度不匹配（定律 4）；2 参数错误。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+EXIT_CRITERIA_CANDIDATES = ("docs/准出判据.md", ".csiv/exit-criteria.md",
+                            "docs/exit-criteria.md", "docs/quality-gate.md")
+# 定律 4 / 图 7-1 的适配矩阵：强度 ∈ 低/中/高，成熟度 ∈ M1..M5
+FIT = {
+    "M1": {"低": "有效", "中": "流于形式", "高": "被绕过"},
+    "M2": {"低": "有效", "中": "流于形式", "高": "被绕过"},
+    "M3": {"低": "形同虚设", "中": "有效", "高": "流于形式"},
+    "M4": {"低": "形同虚设", "中": "偏松", "高": "有效"},
+    "M5": {"低": "形同虚设", "中": "偏松", "高": "有效"},
+}
+LEVEL_NAME = {"M1": "随机型", "M2": "规范型", "M3": "度量型", "M4": "闭环型", "M5": "自适应型"}
+GATE_NAME = {"none": "低（无门禁）", "alarm": "中（告警态）", "block": "高（阻断态）"}
+
+
+def _utf8_stdio() -> None:
+    for s in (sys.stdout, sys.stderr):
+        try:
+            s.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+
+def _read_json(p: Path) -> Optional[Any]:
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def probe_l1(project: Path) -> Dict[str, Any]:
+    for rel in EXIT_CRITERIA_CANDIDATES:
+        f = project / rel
+        if f.is_file():
+            text = f.read_text(encoding="utf-8", errors="replace")
+            has_number = bool(re.search(r"\d+(\.\d+)?\s*(%|分钟|min|小时|h|个|条)", text))
+            return {"present": bool(text.strip()), "path": rel, "has_threshold_number": has_number,
+                    "note": "" if has_number else "判据里没有可读的数字阈值，流水线读不了"}
+    return {"present": False, "path": None, "has_threshold_number": False,
+            "note": "没找到准出判据文件（%s）" % " / ".join(EXIT_CRITERIA_CANDIDATES)}
+
+
+def probe_l2(project: Path) -> Dict[str, Any]:
+    for rel in (".csiv/metrics.json", "docs/metrics.json", ".csiv/度量.json"):
+        doc = _read_json(project / rel)
+        hist = (doc or {}).get("history") if isinstance(doc, dict) else None
+        if hist:
+            ok = [h for h in hist if isinstance(h, dict) and h.get("H") is not None]
+            if ok:
+                return {"present": True, "samples": len(ok), "path": rel,
+                        "latestH": (ok[-1] or {}).get("H"), "note": ""}
+            return {"present": False, "samples": 0, "path": rel,
+                    "note": "%s 有 history 但 H 全为 null" % rel}
+        if isinstance(doc, dict) and doc.get("H") is not None:
+            return {"present": True, "samples": 1, "path": rel,
+                    "latestH": doc.get("H"), "note": "单次样例（%s），无历史趋势" % rel}
+    return {"present": False, "samples": 0,
+            "note": "没有 .csiv/metrics.json（先跑 度量.py --write）"} 
+
+
+def probe_l3(project: Path) -> Dict[str, Any]:
+    st = _read_json(project / ".csiv" / "state.json")
+    if not isinstance(st, dict):
+        return {"present": False, "gate_mode": "none",
+                "note": "没有 .csiv/state.json（门禁未接线）"}
+    mode = str(st.get("gate_mode") or "").lower()
+    if mode not in ("alarm", "block"):
+        return {"present": False, "gate_mode": "none",
+                "note": "state.json 未记录 gate_mode（alarm|block），门禁强度不可判定"}
+    hits = st.get("gate_hits")
+    return {"present": True, "gate_mode": mode,
+            "gate_hits": hits,
+            "note": "" if hits is not None else "没有拦截统计，命中率无法评估"}
+
+
+def probe_l4(project: Path) -> Dict[str, Any]:
+    doc = _read_json(project / ".csiv" / "issues.json")
+    items = (doc or {}).get("issues") if isinstance(doc, dict) else None
+    if not items:
+        return {"present": False, "closed": 0, "asseted": 0,
+                "note": "没有 .csiv/issues.json（未跑 事后复盘.py）"}
+    closed = [i for i in items if str(i.get("status")) == "closed"]
+    pat = re.compile(r"用例|回归|规则|门禁|阈值|检查器")
+    asseted = [i for i in closed if pat.search(str(i.get("resolution") or ""))]
+    present = bool(asseted)
+    return {"present": present, "closed": len(closed), "asseted": len(asseted),
+            "note": "" if present else "没有已关闭且沉淀为用例/规则的问题"}
+
+
+def level_from_layers(layers: Dict[str, Dict[str, Any]], adaptive: bool) -> str:
+    l1, l2, l3, l4 = (layers[k]["present"] for k in ("L1", "L2", "L3", "L4"))
+    if l1 and l2 and l3 and l4:
+        return "M5" if adaptive else "M4"
+    if l1 and l2 and l3:
+        return "M3"
+    if l1:
+        return "M2"
+    return "M1"
+
+
+def apply_declare(layers: Dict[str, Dict[str, Any]], declare: Dict[str, Any]) -> Dict[str, Any]:
+    """显式申报的层不计为「自动证据」，但也不许沉默缺席：申报项一律标注 source=declared。
+
+    自动探测宁可判缺（缺了会提示下一步），因为「自称 M4」是定律 4 最典型的失效前兆。
+    """
+    for key in ("L1", "L2", "L3", "L4"):
+        if key not in declare:
+            continue
+        val = declare[key]
+        if key == "L3":
+            mode = str(val).lower()
+            if mode in ("alarm", "block"):
+                layers[key] = {"present": True, "gate_mode": mode, "gate_hits": None,
+                               "source": "declared", "note": "申报的门禁模式，无拦截统计"}
+            continue
+        if val in (True, "true"):
+            layers[key] = dict(layers[key], present=True, source="declared",
+                               note="申报存在，未自动核对")
+        elif isinstance(val, str):
+            layers[key] = dict(layers[key], present=True, source="declared", path=val,
+                               note="申报路径 %s" % val)
+    return layers
+
+
+def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    layers = {"L1": probe_l1(project), "L2": probe_l2(project),
+              "L3": probe_l3(project), "L4": probe_l4(project)}
+    if declare:
+        layers = apply_declare(layers, declare)
+    # 自适应证据：metrics 历史里出现过 ≥2 次阈值调整记录，或 H 跨越过档位边界
+    doc = _read_json(project / ".csiv" / "metrics.json") or {}
+    hist = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
+    tweaks = sum(1 for h in hist if (h.get("interventions") or "").strip())
+    adaptive = tweaks >= 2
+    level = level_from_layers(layers, adaptive)
+    strength = layers["L3"]["gate_mode"]
+    fit = FIT[level][{ "none": "低", "alarm": "中", "block": "高"}[strength]]
+    gaps = [{"layer": k, "note": v["note"]} for k, v in layers.items()
+            if not v["present"] and v.get("note")]
+    return {"project": str(project), "level": level, "level_name": LEVEL_NAME[level],
+            "layers": layers, "gate_strength": strength, "gate_strength_name": GATE_NAME[strength],
+            "gate_fit": fit, "gaps": gaps, "adaptiveEvidence": adaptive,
+            "nextStep": {
+                "M1": "先建 L1：写一页准出判据（数字阈值），其它都别急",
+                "M2": "建 L2：跑 度量.py --write，让 H 可见",
+                "M3": "接通 L4：缺陷强制 RCA，结论必须落到用例/规则/阈值",
+                "M4": "上自适应：按逃逸率调阈值，Flaky 隔离区常态化",
+                "M5": "保持：故障注入常态化，别让阈值僵化",
+            }[level]}
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _utf8_stdio()
+    ap = argparse.ArgumentParser(description="测试系统成熟度定级与门禁适配（定律 4）")
+    ap.add_argument("project")
+    ap.add_argument("--json", action="store_true", help="只输出 JSON")
+    ap.add_argument("--declare", help="显式申报 JSON，如 {\"L1\":\"docs/准出判据.md\",\"L3\":\"alarm\"}")
+    args = ap.parse_args(argv)
+    project = Path(args.project).resolve()
+    if not project.is_dir():
+        print(json.dumps({"status": "error", "reason": "项目根不存在"}, ensure_ascii=False))
+        return 2
+    declare = None
+    if args.declare:
+        try:
+            declare = json.loads(Path(args.declare).read_text(encoding="utf-8")) if Path(args.declare).is_file() else json.loads(args.declare)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"status": "error", "reason": "申报 JSON 不可解析: %s" % exc}, ensure_ascii=False))
+            return 2
+        if not isinstance(declare, dict):
+            print(json.dumps({"status": "error", "reason": "申报必须是对象"}, ensure_ascii=False))
+            return 2
+    a = assess(project, declare)
+    a["status"] = "ok" if a["gate_fit"] in ("有效", "偏松") else "gate-mismatch"
+    if args.json:
+        print(json.dumps(a, ensure_ascii=False))
+    else:
+        print("成熟度：%s（%s）  门禁强度：%s  适配：%s"
+              % (a["level"], a["level_name"], a["gate_strength_name"], a["gate_fit"]))
+        for k, v in a["layers"].items():
+            print("  %s %s" % (k, "有" if v["present"] else "缺 —— " + str(v.get("note") or "")))
+        if a["gaps"]:
+            print("缺口：" + "；".join("%s %s" % (g["layer"], g["note"]) for g in a["gaps"]))
+        print("下一步：" + a["nextStep"])
+        print(json.dumps(a, ensure_ascii=False))
+    return 0 if a["status"] == "ok" else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
