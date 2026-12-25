@@ -1063,50 +1063,61 @@ def audit_release(skill_root: Path) -> Dict[str, Any]:
     def add(cid: str, ok: bool, detail: str) -> None:
         findings.append({"check": cid, "ok": bool(ok), "detail": detail})
 
+    # 没有回执时**不许整段早退**。早退等于把「本机没发过」当成「发布链没问题」：
+    # 覆盖核对（AUD-7）与缺口核对（AUD-8）也随之消失，于是干净检出（CI 每次首跑）
+    # 只看到一句 audit-no-receipt 就算过。回执类事实确实无从核对，那就标 skipped
+    # 并明说「不算通过」；本地拿得到的事实（覆盖、缺口）照查。
     if not rcpt:
-        return {"action": "audit", "status": "audit-no-receipt",
-                "note": "本机无发布回执，无可审计事实（首次发布后自动具备）",
-                "findings": []}
+        for _cid, _what in (("AUD-1", "版本不回退"), ("AUD-2", "版本序列递增"),
+                            ("AUD-3", "versionId 唯一"), ("AUD-4", "内容指纹互异"),
+                            ("AUD-5", "字节自洽")):
+            findings.append({"check": _cid, "ok": None, "skipped": True,
+                             "detail": "本机无发布回执：%s 无从核对，记为未核对（不算通过）" % _what})
 
-    top_v = parse_version(str(rcpt.get("version", "")))
+    top_v = parse_version(str((rcpt or {}).get("version", "")))
     # 本地可以领先回执（升了版还没发），但不该落后：落后说明目录被回退过，回执比代码新
-    add("AUD-1", top_v is not None and local >= top_v,
-        "回执顶层版本 %s vs 本地 %s（本地领先=有未发布改动，合格；落后=目录被回退）"
-        % (rcpt.get("version"), ver_str(local)))
+    if rcpt:
+        add("AUD-1", top_v is not None and local >= top_v,
+            "回执顶层版本 %s vs 本地 %s（本地领先=有未发布改动，合格；落后=目录被回退）"
+            % (rcpt.get("version"), ver_str(local)))
 
-    hist = [h for h in (rcpt.get("history") or []) if isinstance(h, dict)] or [rcpt]
-    vers = [parse_version(str(h.get("version", ""))) for h in hist]
-    vers_ok = [v for v in vers if v]
-    mono = len(vers_ok) < 2 or all(vers_ok[i] < vers_ok[i + 1] for i in range(len(vers_ok) - 1))
-    add("AUD-2", mono, "历史版本序列 %s 必须严格递增（回退即版本号被抢注或回滚）"
-        % [ver_str(v) for v in vers_ok])
+    if rcpt:
+        hist = [h for h in (rcpt.get("history") or []) if isinstance(h, dict)] or [rcpt]
+        vers = [parse_version(str(h.get("version", ""))) for h in hist]
+        vers_ok = [v for v in vers if v]
+        mono = len(vers_ok) < 2 or all(vers_ok[i] < vers_ok[i + 1] for i in range(len(vers_ok) - 1))
+        add("AUD-2", mono, "历史版本序列 %s 必须严格递增（回退即版本号被抢注或回滚）"
+            % [ver_str(v) for v in vers_ok])
 
-    ids = [h.get("versionId") for h in hist if h.get("versionId")]
-    add("AUD-3", len(ids) == len(set(ids)), "versionId 必须互不相同：%s" % ids)
+        ids = [h.get("versionId") for h in hist if h.get("versionId")]
+        add("AUD-3", len(ids) == len(set(ids)), "versionId 必须互不相同：%s" % ids)
 
-    seen: Dict[str, Any] = {}
-    dup: List[List[Any]] = []
-    for h in hist:
-        fp = h.get("contentFingerprint")
-        if not fp:
-            continue
-        if fp in seen and seen[fp] != h.get("version"):
-            dup.append([seen[fp], h.get("version")])
-        seen.setdefault(fp, h.get("version"))
-    add("AUD-4", not dup, "内容指纹重复的版本对（空转版本）: %s" % (dup or "无"))
+        seen: Dict[str, Any] = {}
+        dup: List[List[Any]] = []
+        for h in hist:
+            fp = h.get("contentFingerprint")
+            if not fp:
+                continue
+            if fp in seen and seen[fp] != h.get("version"):
+                dup.append([seen[fp], h.get("version")])
+            seen.setdefault(fp, h.get("version"))
+        add("AUD-4", not dup, "内容指纹重复的版本对（空转版本）: %s" % (dup or "无"))
 
-    zb, cb = rcpt.get("zipBytes"), rcpt.get("contentBytes")
-    add("AUD-5", isinstance(zb, int) and zb > 0 and (not isinstance(cb, int) or cb >= zb),
-        "zipBytes=%s / contentBytes=%s（zipBytes 必须是压缩包字节，且不大于内容字节）" % (zb, cb))
+        zb, cb = rcpt.get("zipBytes"), rcpt.get("contentBytes")
+        add("AUD-5", isinstance(zb, int) and zb > 0 and (not isinstance(cb, int) or cb >= zb),
+            "zipBytes=%s / contentBytes=%s（zipBytes 必须是压缩包字节，且不大于内容字节）" % (zb, cb))
 
     # 与 do_publish 用同一套目录与命名规则：原先按 SLUG 拼（含 "/"）去 glob，
     # 永远匹配不到，AUD-6 于是「没跑过却报合格」—— 又一个自造的假检查。
     out_dir = skill_root.parent.parent / "skills_publish" if skill_root.parent.name.startswith("@") \
         else skill_root.parent / "skills_publish"
-    zips = sorted(out_dir.glob("%s-%s.zip" % (SKILL_DIRNAME, rcpt.get("version"))))
+    zips = sorted(out_dir.glob("%s-%s.zip" % (SKILL_DIRNAME, (rcpt or {}).get("version"))))
     if zips:
         actual = zips[-1].stat().st_size
         add("AUD-6", actual == zb, "磁盘包 %s = %d B vs 回执 zipBytes=%s" % (zips[-1].name, actual, zb))
+    elif not rcpt:
+        findings.append({"check": "AUD-6", "ok": None, "skipped": True,
+                         "detail": "本机无发布回执：磁盘包字节无从比对，记为未核对（不算通过）"})
     else:
         add("AUD-6", True, "本机无该版本 zip 留存（%s），跳过磁盘核对，不计为失败" % out_dir)
 
@@ -1151,11 +1162,18 @@ def audit_release(skill_root: Path) -> Dict[str, Any]:
         add("AUD-8", True, "缺口 %d 条：均写明补齐条件并归入三类状态（本机不可测/未实现/待拍板）"
             % kg["rows"])
 
-    failed = [f["check"] for f in findings if not f["ok"]]
-    return {"action": "audit", "status": "audit-pass" if not failed else "audit-fail",
-            "version": rcpt.get("version"), "versionId": rcpt.get("versionId"),
-            "local": ver_str(local), "findings": findings, "failed": failed,
-            "note": "本机自证；平台侧不提供逐版本 versionId，跨端核对需 skillhub install --force 比对"}
+    failed = [f["check"] for f in findings if f["ok"] is False]
+    skipped = [f["check"] for f in findings if f.get("skipped")]
+    status = "audit-fail" if failed else ("audit-no-receipt" if skipped else "audit-pass")
+    out: Dict[str, Any] = {"action": "audit", "status": status, "local": ver_str(local),
+                           "findings": findings, "failed": failed, "skipped": skipped}
+    if rcpt:
+        out.update(version=rcpt.get("version"), versionId=rcpt.get("versionId"))
+    out["note"] = ("本机自证；平台侧不提供逐版本 versionId，跨端核对需 skillhub install --force 比对"
+                   if not skipped else
+                   "本机无发布回执：%s 未核对（不算通过）；覆盖与缺口核对已照常执行"
+                   % "/".join(skipped))
+    return out
 
 
 def main() -> int:
