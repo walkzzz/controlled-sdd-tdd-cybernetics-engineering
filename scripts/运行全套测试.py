@@ -1209,11 +1209,14 @@ def test_remote_fallback():
 
 
 def test_license_terms():
-    """LIC-001：仓库有 MIT 许可证，且发布包里真的带上它。
+    """LIC-001：许可证「仓库有全文、包内无非法文件、条款有承载」三件事都要成立。
 
-    只放一个 LICENSE 文件不够：分发走的是 zip，zip 是按排除规则「从磁盘捞文件」，
-    一旦有人把 LICENSE 加进排除表（或改名），远端包就没有许可条款，
-    而仓库看起来一切正常。所以两边都断言。
+    判据曾经写错，代价是四个版本发不出去：
+    第一版要求「zip 内真的有 LICENSE 条目」，理由是「分发走 zip，仓库里有不代表用户拿到」。
+    这个理由本身没错，但它假设了平台接受无扩展名文件——真发一次就
+    `400 {"error": "不允许的文件类型: LICENSE"}`，1.4.27→1.4.30 全部卡在这里，
+    而本地 88 条用例一路全绿。门禁要求的产物，被发布平台判成非法，只能靠「不要求它进包」来解：
+    仓库保留 MIT 全文，包内条款由 SKILL.md 的「许可证」段承载，并断言包里没有无扩展名条目。
     """
     lic = SKILL / 'LICENSE'
     text = lic.read_text(encoding='utf-8') if lic.exists() else ''
@@ -1227,12 +1230,20 @@ def test_license_terms():
         zpath = Path(d) / 'lic.zip'
         ok_pack, info = sp.stage_and_pack(SKILL, zpath)
         names = zipfile.ZipFile(zpath).namelist() if ok_pack else []
+        bare = [nm for nm in names if '.' not in nm.rstrip('/').split('/')[-1]]
         in_pkg = any(nm.rstrip('/').split('/')[-1] == 'LICENSE' for nm in names)
-    rec('LIC-001', '发布', 'MIT 许可证存在且随发布包分发（仓库与 zip 双查）', is_mit and in_pkg,
+    smd = (SKILL / 'SKILL.md').read_text(encoding='utf-8')
+    claused = '许可证' in smd and 'MIT' in smd
+    # 2026-12-25（S107）判据翻转：原先要求「zip 内有 LICENSE」，而 SkillHub 的白名单
+    # 不认无扩展名文件，真发一次就 400 `不允许的文件类型: LICENSE`——1.4.27→1.4.30
+    # 四个版本全部发不出去，本地门禁却一路全绿。门禁要求的产物被平台判非法，
+    # 只能由「不要求它进包」来解：仓库保全文，包内条款由 SKILL.md 的许可证段承载。
+    rec('LIC-001', '发布', 'MIT 许可证在仓库为全文、且包内用 SKILL.md 条款承载（不含平台拒收的无扩展名文件）',
+        is_mit and ok_pack and not bare and not in_pkg and claused,
         {'has_file': lic.exists(), 'is_mit': is_mit, 'in_package': in_pkg,
-         'zip_entries': len(names)},
-        expected='LICENSE 为 MIT 全文，且 zip 内出现 LICENSE 条目',
-        actual=f"is_mit={is_mit} in_package={in_pkg}")
+         'bare_entries': bare[:5], 'skill_md_clause': claused, 'zip_entries': len(names)},
+        expected='仓库 MIT 全文；zip 内无无扩展名文件；SKILL.md 含许可证段',
+        actual=f"is_mit={is_mit} in_package={in_pkg} bare={len(bare)} clause={claused}")
 
 
 def main():

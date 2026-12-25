@@ -175,6 +175,8 @@ def receipt_same_content(rcpt: Any, fingerprint: Optional[str]) -> Optional[bool
 _PKG_IGNORE_NAMES = ("__pycache__", "*.pyc", "*.heal.tmp", "skills_publish", ".csiv",
                      ".git", ".gitignore", ".gitattributes", ".github", ".githooks")
 _PKG_IGNORE_DIRS = ("scripts/测试与证据",)
+# 无扩展名文件：SkillHub 打包白名单不接受，真打一次就 400（见 pkg_excluded 注释）。
+_PKG_BARE_EXCLUDED = ("LICENSE",)
 # 仓库元数据：**任意深度**都不进包。必须按路径段判定，不能只看首段——
 # 2026-12-25 实测：`assets/baseline/files/.github/workflows/ci.yml`（基线副本里的同名目录）
 # 首段是 `assets`，首段判断放它进包，而 shutil.ignore_patterns 按名字在任何深度排掉它，
@@ -204,6 +206,14 @@ def pkg_excluded(rel: "Path") -> bool:
     if _meta_in_parts(rel) or rel.name in (".gitignore", ".gitattributes"):
         return True
     if rel.name == "__pycache__" or rel.suffix in (".pyc",) or rel.name.endswith(".heal.tmp"):
+        return True
+    # 2026-12-25（S107）：`LICENSE` 必须排除。SkillHub 的打包白名单不认无扩展名文件，
+    # 真打一次就 400：`{"error": "不允许的文件类型: LICENSE"}`。
+    # 上一版为了让 LIC-001 的「zip 内有 LICENSE」变绿把它塞进包，代价是
+    # 1.4.27 → 1.4.30 连续四个版本全部发不出去，而本地门禁一路全绿——
+    # 门禁要求的产物，被发布平台判定为非法，这种矛盾只能由「不要求它进包」来解。
+    # 许可证条款改由包内 `SKILL.md` 的「许可证」段承载，LIC-001 同时守这两头。
+    if rel.name in _PKG_BARE_EXCLUDED:
         return True
     return "__pycache__" in rel.parts
 
