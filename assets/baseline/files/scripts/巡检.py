@@ -115,6 +115,115 @@ def find_layers_file(project: Path) -> Optional[Path]:
     return None
 
 
+def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
+               mat: Dict[str, Any], loop: Dict[str, Any], cad: Dict[str, Any],
+               th: Dict[str, Any]) -> List[Dict[str, str]]:
+    """七定律逐条体检：每条定律映射到一个可算的量，只允许四种结论。
+
+    理论的七定律是判读工具，不是口号。这里最需要防的错是「定律总是对的，所以判成立」——
+    那等于把不可观测悄悄记成健康（违背 A1）。因此除 `hold` 外只留三档：
+    `violated`（有数据且不成立）、`edge`（有数据但落在边界带）、`unmeasured`（缺数据）。
+    """
+    laws: List[Dict[str, str]] = []
+
+    def add(no: int, name: str, verdict: str, value: str, detail: str) -> None:
+        laws.append({"no": str(no), "name": name, "verdict": verdict,
+                     "value": value, "detail": detail})
+
+    L = latest or {}
+
+    # 定律 1：C ≈ C₀·e^(k·Δt)，k 取 0.12/天（理论 §5 图 5-1 同口径）。
+    tfb = L.get("tfb")
+    if not isinstance(tfb, (int, float)):
+        add(1, "反馈延迟", "unmeasured", "Δt=—",
+            "缺 tfb：没有一次「提交→红灯」的实测延迟，纠偏成本无法折算（不填 0）")
+    else:
+        days = float(tfb) / 1440.0
+        cost = 2.718281828459045 ** (0.12 * days)
+        verdict = "hold" if days <= 3.0 else ("edge" if days <= 10.0 else "violated")
+        add(1, "反馈延迟", verdict, "Δt=%.2f 天，C≈%.1f×C₀" % (days, cost),
+            "按 C=C₀·e^(0.12Δt) 折算：Δt≤3 天为优，超 10 天说明缺陷在途太久，"
+            "该动的是左移/小批量/快构建，不是加人")
+
+    # 定律 2：倒金字塔——e2e 占比是形状的主轴（>20% 判倒挂）。
+    if structure.get("status") in ("ok", "structure-suspect") and structure.get("e2eShare") is not None:
+        share = float(structure["e2eShare"])
+        verdict = "hold" if share <= 0.10 else ("edge" if share <= 0.20 else "violated")
+        add(2, "分层经济", verdict,
+            "e2e %.0f%% / 单测 %.0f%%" % (share * 100, float(structure.get("unitShare") or 0) * 100),
+            "单位缺陷发现成本随层级上升而陡增：底层多而快、顶层少而精；"
+            ">20% 即倒挂，反馈速度与成本同时恶化")
+    else:
+        add(2, "分层经济", "unmeasured", "e2e=—",
+            "分层统计缺失或未填数（%s）：形状不判定"
+            % (structure.get("reason") or structure.get("note") or "无数据"))
+
+    # 定律 3：覆盖率是下界约束（必要条件），充分性要靠断言密度/变异来补。
+    c, ad = L.get("c"), structure.get("assertDensity")
+    c_ok = isinstance(c, (int, float)) and float(c) >= th["c"]
+    if not isinstance(c, (int, float)) and ad is None:
+        add(3, "覆盖必要不充分", "unmeasured", "cΔ=—，断言密度=—",
+            "既无变更覆盖率也无断言密度：必要与充分两侧都不可测")
+    elif not isinstance(c, (int, float)):
+        add(3, "覆盖必要不充分", "unmeasured", "cΔ=—，断言密度=%s" % ad,
+            "缺 cΔ：低覆盖必然高风险这条能查，但下界是否满足不知道，不判成立")
+    elif not c_ok:
+        add(3, "覆盖必要不充分", "violated", "cΔ=%.2f < %.2f" % (float(c), th["c"]),
+            "覆盖率跌破档位下界，按理论这已是「必然蕴含高风险」，先补覆盖再谈其他")
+    elif ad is None:
+        add(3, "覆盖必要不充分", "edge", "cΔ=%.2f，断言密度=—" % float(c),
+            "下界达标，但充分性（断言密度/变异得分）不可测：高覆盖不等于无缺陷，别据此放行")
+    elif float(ad) < 1.0:
+        add(3, "覆盖必要不充分", "violated", "cΔ=%.2f，断言密度=%.2f" % (float(c), float(ad)),
+            "覆盖率达标而断言密度 <1：用例跑过但没断言，是「僵尸用例」，覆盖数是虚的")
+    else:
+        add(3, "覆盖必要不充分", "hold", "cΔ=%.2f，断言密度=%.2f" % (float(c), float(ad)),
+            "下界满足且有断言支撑；仍建议以变异测试补充分性（理论 §11.2）")
+
+    # 定律 4：门禁强度 vs 成熟度，按当前强度的适配判（按请求强度投影在接线/度量门里做）。
+    fit = mat.get("gate_fit")
+    verdict = "hold" if fit in ("有效", "偏松") else ("unmeasured" if not fit else "violated")
+    add(4, "门禁适配", verdict, "%s + %s = %s" % (mat.get("level"), mat.get("gate_strength_name"), fit),
+        "门禁强度超过成熟度会被绕过而不是被执行；偏紧先降级为告警，"
+        "偏松则按请求强度用 projected_fit 逐档收紧")
+
+    # 定律 5：信噪比——f 是噪声的代理量。
+    f = L.get("f")
+    if not isinstance(f, (int, float)):
+        add(5, "信噪比", "unmeasured", "f=—",
+            "缺 Flaky 率：红灯是否可信无从判断，此时「通过」也不能当信号用")
+    else:
+        verdict = "hold" if float(f) <= th["f"] else "violated"
+        add(5, "信噪比", verdict, "f=%.3f / 阈值 %.3f" % (float(f), th["f"]),
+            "不稳定用例与重复反馈是噪声：噪声超标时决策质量按比例下降，先隔离再谈覆盖率")
+
+    # 定律 6：逃逸率是召回的度量，不是「代码差」的度量。
+    e = L.get("e")
+    if not isinstance(e, (int, float)):
+        add(6, "逃逸守恒", "unmeasured", "e=—",
+            "缺逃逸率：召回能力不可测；此时任何「质量不错」的判断都没有证据")
+    else:
+        verdict = "hold" if float(e) <= th["e"] else "violated"
+        detail = "逃逸率衡量测试系统对真实缺陷的召回：超标说明策略与门禁有盲区，不该只追责实现"
+        if verdict == "hold" and isinstance(c, (int, float)) and float(c) >= th["c"] and float(e) > 0:
+            detail += "；覆盖率已达标仍有逃逸，盲区在覆盖率维度之外（变异/风险分析）"
+        add(6, "逃逸守恒", verdict, "e=%.3f / 阈值 %.3f" % (float(e), th["e"]), detail)
+
+    # 定律 7：缺陷 → 用例 → 回归集 → 门禁，沉淀率是这个复利链条的斜率。
+    rate = loop.get("rate")
+    if rate is None:
+        add(7, "闭环增值", "unmeasured", "沉淀率=—",
+            "没有已关闭问题或缺沉淀字段（%s）：复利链条无从计算"
+            % (loop.get("note") or "无已关闭项"))
+    else:
+        verdict = "hold" if float(rate) >= 0.5 else "violated"
+        add(7, "闭环增值", verdict, "沉淀率=%.2f（%d/%d）" % (float(rate), loop.get("asseted", 0),
+                                                          loop.get("closed", 0)),
+            "每次缺陷沉淀为用例/门禁规则，系统能力才单调递增；只修不沉淀等于每次从零开始")
+
+    return laws
+
+
 def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     mo, me = _load("成熟度.py"), _load("度量.py")
     mat = mo.assess(project)
@@ -229,6 +338,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
     val_entries = [h for h in entries
                    if any(h.get(k) is not None for k, _, _ in SERIES)]
     trend = build_trend(val_entries)
+    laws = laws_table(latest, structure, mat, loop, cad, th)
 
     if latest is None:
         verdict = "insufficient-data"
@@ -243,6 +353,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                          "gate_strength": mat["gate_strength"]},
             "gaps": mat.get("gaps") or [], "structure": structure, "loopValue": loop,
             "cadence": cad, "fiveQuestions": five, "findings": findings,
+            "laws": laws,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
 
@@ -306,6 +417,23 @@ def render(r: Dict[str, Any]) -> str:
                % "、".join(i["label"] for i in bad)) if bad else
           "逐项看：无单项恶化（或样本不足，不可判）。"]
 
+    L += ["", "## 七定律体检（理论 §5）", "",
+          "| 定律 | 实测 | 结论 |", "|---|---|---|"]
+    vword = {"hold": "成立", "edge": "边界", "violated": "不成立", "unmeasured": "不可测"}
+    for law in r.get("laws") or []:
+        L.append("| %s %s | %s | **%s** |" % (law["no"], law["name"], law["value"],
+                                              vword.get(law["verdict"], law["verdict"])))
+    bad_laws = [w for w in (r.get("laws") or []) if w["verdict"] == "violated"]
+    unk_laws = [w for w in (r.get("laws") or []) if w["verdict"] == "unmeasured"]
+    L += ["", ("不成立 %d 条（%s）、不可测 %d 条（%s）——**不可测不是成立**。"
+               % (len(bad_laws), "、".join("定律 " + w["no"] for w in bad_laws) or "无",
+                  len(unk_laws), "、".join("定律 " + w["no"] for w in unk_laws) or "无"))
+          if (bad_laws or unk_laws) else "七条定律均有数据支撑且成立。"]
+    if unk_laws:
+        L += [""]
+        for w in unk_laws:
+            L.append("- 定律 %s %s 不可测：%s" % (w["no"], w["name"], w["detail"]))
+
     L += ["", "## 闭环增值（定律 7）", "",
           "已关闭 %d 条，沉淀 %d 条，率 = %s。%s"
           % (r["loopValue"]["closed"], r["loopValue"]["asseted"],
@@ -360,7 +488,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(text, encoding="utf-8", newline="\n")
         print(json.dumps({k: r[k] for k in ("project", "at", "verdict", "H", "band", "samples")}
-                         | {"report": str(out), "findings": len(r["findings"])},
+                         | {"report": str(out), "findings": len(r["findings"]),
+                            "lawsBroken": [w["no"] for w in r["laws"] if w["verdict"] == "violated"],
+                            "lawsUnmeasured": [w["no"] for w in r["laws"] if w["verdict"] == "unmeasured"]},
                          ensure_ascii=False))
     return 0 if r["verdict"] == "ok" else 3
 

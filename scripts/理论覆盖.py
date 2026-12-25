@@ -78,24 +78,69 @@ def audit(matrix: Dict[str, Any], results: Dict[str, Any], root: Path) -> Dict[s
             "ok": not uncovered and not set(dangling)}
 
 
+_GAP_EMPTY_TALK = ("后续完善", "后续补充", "TODO", "todo", "待补充", "TBD", "以后再", "有空再")
+_GAP_SECTIONS = ("本机不可测", "未实现", "待拍板")
+
+
 def _gaps(path: Path) -> Dict[str, Any]:
     """数一数缺口清单里登记了多少条——覆盖率高不等于理论全落地。
 
     覆盖 36/36 只说明「已落地的那部分都有用例钉住」。若不同时报出还有多少条
     明确没落地，读者会把 36/36 读成「理论全实现了」。这是本函数存在的唯一理由。
+
+    v1.22 起不只数行数，还检查每条是否**真的可执行**：补齐条件那一列不许空、
+    不许写「后续完善」这类空话、每条必须归入三类状态之一。清单变成空壳表格时，
+    「另有 12 条缺口」比不写更误导，所以空壳要能被审计抓住。
     """
     try:
         text = path.read_text(encoding="utf-8")
     except OSError:
-        return {"present": False, "rows": 0, "note": "没有 references/缺口清单.md"}
+        return {"present": False, "rows": 0, "note": "没有 references/缺口清单.md",
+                "problems": ["缺口清单不存在"]}
     rows = 0
-    for line in text.splitlines():
-        s = line.strip()
-        # 只数表格数据行：以 | 开头、不是表头分隔、且不是表头本身
-        if s.startswith("|") and "---" not in s and "项" not in s.split("|")[1]:
-            if len([c for c in s.split("|")[1:-1] if c.strip()]) >= 3:
-                rows += 1
-    return {"present": True, "rows": rows}
+    problems: List[str] = []
+    section = ""
+    fix_col: Optional[int] = None
+    lines = text.splitlines()
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if s.startswith("## "):
+            section = s[3:].strip()
+            fix_col = None
+            if not any(k in section for k in _GAP_SECTIONS):
+                problems.append("小节「%s」不属于三类状态（本机不可测/未实现/待拍板）" % section)
+            continue
+        if not s.startswith("|"):
+            continue
+        cells = [c.strip() for c in s.split("|")[1:-1]]
+        if all(set(c) <= set("-: ") and c for c in cells):
+            continue  # 表头分隔行
+        # 表头 = 紧跟分隔行的那一行：只在这里取「补齐条件」列号，不把它当数据行。
+        nxt = [x.strip() for x in (lines[idx + 1].strip().split("|")[1:-1]
+                                   if idx + 1 < len(lines) else [])]
+        if nxt and all(set(c) <= set("-: ") and c for c in nxt):
+            fix_col = cells.index("补齐条件") if "补齐条件" in cells else None
+            continue
+        if not cells or not cells[0]:
+            continue
+        # 不能用「非空单元格 ≥3」筛数据行：补齐条件空着的那一行正是最该被抓出来的，
+        # 按非空数一筛就整行跳过，缺陷清单瞬间变成「没问题」。
+        rows += 1
+        label = cells[0]
+        if fix_col is None:
+            problems.append("「%s」所在小节没有「补齐条件」列" % label)
+            continue
+        fix = cells[fix_col] if fix_col < len(cells) else ""
+        if not fix:
+            problems.append("「%s」没写补齐条件" % label)
+        elif len(fix) < 6:
+            problems.append("「%s」的补齐条件太短（「%s」）" % (label, fix))
+        else:
+            for w in _GAP_EMPTY_TALK:
+                if w in fix:
+                    problems.append("「%s」的补齐条件是空话（含「%s」）" % (label, w))
+                    break
+    return {"present": True, "rows": rows, "problems": problems}
 
 
 def render(r: Dict[str, Any]) -> str:

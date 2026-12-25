@@ -2,77 +2,512 @@
   "schema": 1,
   "_note": "理论项 → 实现 → 钉住它的用例。只用「能跑的用例」当覆盖证据，不用「文档里写了」当证据。",
   "items": [
-    {"id": "A1", "kind": "公理", "title": "可观测才可控", "impl": ["scripts/度量.py", "scripts/成熟度.py"],
-     "cases": ["MET-003", "MAT-004", "PAT-003"]},
-    {"id": "A2", "kind": "公理", "title": "测试只能证伪", "impl": ["scripts/结构体检.py"],
-     "cases": ["STR-001", "STR-002", "MET-004"]},
-    {"id": "A3", "kind": "公理", "title": "无反馈不成系统", "impl": ["scripts/度量门.py", "scripts/失效诊断.py"],
-     "cases": ["MET-005", "FAI-002", "PAT-003"]},
-    {"id": "L1", "kind": "层", "title": "规范层：有数字阈值的准出判据", "impl": ["scripts/接线.py", "scripts/成熟度.py"],
-     "cases": ["WIR-002", "MAT-001"]},
-    {"id": "L2", "kind": "层", "title": "观测层：可复算的状态向量", "impl": ["scripts/度量.py"],
-     "cases": ["MET-001", "DER-003", "WIR-004"]},
-    {"id": "L3", "kind": "层", "title": "决策层：门禁强度与拦截统计", "impl": ["scripts/度量门.py", "scripts/gate.sh"],
-     "cases": ["MET-005", "MET-007", "MET-008"]},
-    {"id": "L4", "kind": "层", "title": "进化层：问题沉淀为用例/规则", "impl": ["scripts/关闭问题.py", "scripts/事后复盘.py"],
-     "cases": ["CLS-001", "CLS-004", "PAT-001", "CLO-005"]},
-    {"id": "DUAL", "kind": "结构", "title": "双环：T_in ≪ T_out", "impl": ["scripts/巡检.py"],
-     "cases": ["PAT-004"]},
-    {"id": "LAW1", "kind": "定律", "title": "反馈延迟：纠偏成本随延迟指数增长", "impl": ["scripts/结构体检.py", "scripts/巡检.py"],
-     "cases": ["STR-001", "PAT-004"]},
-    {"id": "LAW2", "kind": "定律", "title": "分层经济：单位缺陷成本随层级陡增", "impl": ["scripts/结构体检.py"],
-     "cases": ["STR-001", "STR-002", "WIR-004"]},
-    {"id": "LAW3", "kind": "定律", "title": "覆盖必要不充分", "impl": ["scripts/结构体检.py", "scripts/度量.py"],
-     "cases": ["STR-001", "MET-004"]},
-    {"id": "LAW4", "kind": "定律", "title": "门禁适配：强度超过成熟度会被绕过", "impl": ["scripts/成熟度.py", "scripts/度量门.py", "scripts/接线.py"],
-     "cases": ["MAT-001", "MAT-002", "MET-006", "WIR-003", "PAT-005"]},
-    {"id": "LAW5", "kind": "定律", "title": "信噪比：Flaky 与重复反馈是噪声", "impl": ["scripts/度量.py", "scripts/失效诊断.py"],
-     "cases": ["MET-001", "FAI-001"]},
-    {"id": "LAW6", "kind": "定律", "title": "逃逸守恒：e 衡量对真实缺陷的召回", "impl": ["scripts/度量.py"],
-     "cases": ["DER-001", "DER-002"]},
-    {"id": "LAW7", "kind": "定律", "title": "闭环增值：缺陷沉淀为用例与门禁", "impl": ["scripts/关闭问题.py", "scripts/度量.py"],
-     "cases": ["CLS-004", "MET-004", "PAT-001", "CLO-006"]},
-    {"id": "ST", "kind": "度量", "title": "状态向量 S(t) 七分量与归一化", "impl": ["scripts/度量.py"],
-     "cases": ["MET-001", "MET-002", "DER-008"]},
-    {"id": "H", "kind": "度量", "title": "健康度 H = 加权和 + 三档分级", "impl": ["scripts/度量.py"],
-     "cases": ["MET-001", "MET-002"]},
-    {"id": "SKEL", "kind": "度量", "title": "骨架项 p/cΔ/e 缺失即 H=null", "impl": ["scripts/度量.py"],
-     "cases": ["MET-003", "DER-004", "DER-005", "DER-009"]},
-    {"id": "CTRL", "kind": "度量", "title": "控制律：越界给动作而非只报数", "impl": ["scripts/度量.py", "scripts/接线.py"],
-     "cases": ["MET-002"]},
-    {"id": "GOODHART", "kind": "度量", "title": "指标操纵：指标好看但逃逸率上升", "impl": ["scripts/度量.py"],
-     "cases": ["MET-004"]},
-    {"id": "DE-e", "kind": "口径", "title": "e = 上线后发现 ÷ 已标注（禁用 stage 顶替）", "impl": ["scripts/度量.py", "scripts/记录问题.py", "scripts/补字段.py"],
-     "cases": ["DER-001", "DER-002", "FIL-002"]},
-    {"id": "DE-c", "kind": "口径", "title": "cΔ = diff 新增行 ∩ 覆盖率语句行", "impl": ["scripts/度量.py"],
-     "cases": ["DER-003", "DER-004", "DER-005", "DER-006", "DER-007"]},
-    {"id": "DE-d", "kind": "口径", "title": "d = 台账条数 ÷ 源码千行（测试不算分母）", "impl": ["scripts/度量.py"],
-     "cases": ["DER-008", "DER-009"]},
-    {"id": "DE-tau", "kind": "口径", "title": "τ = closed_at − at，缺则不可测", "impl": ["scripts/度量.py", "scripts/关闭问题.py"],
-     "cases": ["DER-010"]},
-    {"id": "LAYERS", "kind": "结构", "title": "分层统计：空槽位不得变成结论", "impl": ["scripts/接线.py", "scripts/结构体检.py", "scripts/巡检.py", "scripts/失效诊断.py"],
-     "cases": ["WIR-004", "STR-004", "PAT-006", "PAT-008"]},
-    {"id": "TREND", "kind": "度量", "title": "S(t) 逐项趋势：H 掩盖单项恶化", "impl": ["scripts/巡检.py"],
-     "cases": ["PAT-007"]},
-    {"id": "LOOPVAL", "kind": "度量", "title": "闭环增值率：关闭了但没沉淀", "impl": ["scripts/度量.py"],
-     "cases": ["MET-004", "PAT-001"]},
-    {"id": "Q5", "kind": "流程", "title": "外环五问：能算标自动、不能算写需人工", "impl": ["scripts/巡检.py"],
-     "cases": ["PAT-001", "PAT-003"]},
-    {"id": "M1-M5", "kind": "成熟度", "title": "四级证据定级 + 自适应证据", "impl": ["scripts/成熟度.py"],
-     "cases": ["MAT-001", "MAT-002", "MAT-003", "MET-009"]},
-    {"id": "GATEFIT", "kind": "成熟度", "title": "门禁适配矩阵按请求强度投影", "impl": ["scripts/成熟度.py"],
-     "cases": ["MET-006", "WIR-003"]},
-    {"id": "F1", "kind": "失效模式", "title": "① 反馈断裂", "impl": ["scripts/失效诊断.py"],
-     "cases": ["FAI-001", "FAI-002"]},
-    {"id": "F2", "kind": "失效模式", "title": "② 结构倒挂", "impl": ["scripts/失效诊断.py", "scripts/结构体检.py"],
-     "cases": ["FAI-001", "STR-002"]},
-    {"id": "F3", "kind": "失效模式", "title": "③ 门禁虚设", "impl": ["scripts/失效诊断.py"],
-     "cases": ["FAI-003", "PAT-005"]},
-    {"id": "F4", "kind": "失效模式", "title": "④ 指标操纵", "impl": ["scripts/失效诊断.py", "scripts/度量.py"],
-     "cases": ["FAI-001", "MET-004"]},
-    {"id": "F5", "kind": "失效模式", "title": "⑤ 噪声淹没", "impl": ["scripts/失效诊断.py"],
-     "cases": ["FAI-001"]},
-    {"id": "F6", "kind": "失效模式", "title": "⑥ 局部最优", "impl": ["scripts/失效诊断.py"],
-     "cases": ["FAI-006", "FAI-004"]}
+    {
+      "id": "A1",
+      "kind": "公理",
+      "title": "可观测才可控",
+      "impl": [
+        "scripts/度量.py",
+        "scripts/成熟度.py"
+      ],
+      "cases": [
+        "MET-003",
+        "MAT-004",
+        "PAT-003"
+      ]
+    },
+    {
+      "id": "A2",
+      "kind": "公理",
+      "title": "测试只能证伪",
+      "impl": [
+        "scripts/结构体检.py"
+      ],
+      "cases": [
+        "STR-001",
+        "STR-002",
+        "MET-004"
+      ]
+    },
+    {
+      "id": "A3",
+      "kind": "公理",
+      "title": "无反馈不成系统",
+      "impl": [
+        "scripts/度量门.py",
+        "scripts/失效诊断.py"
+      ],
+      "cases": [
+        "MET-005",
+        "FAI-002",
+        "PAT-003"
+      ]
+    },
+    {
+      "id": "L1",
+      "kind": "层",
+      "title": "规范层：有数字阈值的准出判据",
+      "impl": [
+        "scripts/接线.py",
+        "scripts/成熟度.py"
+      ],
+      "cases": [
+        "WIR-002",
+        "MAT-001"
+      ]
+    },
+    {
+      "id": "L2",
+      "kind": "层",
+      "title": "观测层：可复算的状态向量",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "MET-001",
+        "DER-003",
+        "WIR-004"
+      ]
+    },
+    {
+      "id": "L3",
+      "kind": "层",
+      "title": "决策层：门禁强度与拦截统计",
+      "impl": [
+        "scripts/度量门.py",
+        "scripts/gate.sh"
+      ],
+      "cases": [
+        "MET-005",
+        "MET-007",
+        "MET-008"
+      ]
+    },
+    {
+      "id": "L4",
+      "kind": "层",
+      "title": "进化层：问题沉淀为用例/规则",
+      "impl": [
+        "scripts/关闭问题.py",
+        "scripts/事后复盘.py"
+      ],
+      "cases": [
+        "CLS-001",
+        "CLS-004",
+        "PAT-001",
+        "CLO-005"
+      ]
+    },
+    {
+      "id": "DUAL",
+      "kind": "结构",
+      "title": "双环：T_in ≪ T_out",
+      "impl": [
+        "scripts/巡检.py"
+      ],
+      "cases": [
+        "PAT-004"
+      ]
+    },
+    {
+      "id": "LAW1",
+      "kind": "定律",
+      "title": "反馈延迟：纠偏成本随延迟指数增长",
+      "impl": [
+        "scripts/结构体检.py",
+        "scripts/巡检.py"
+      ],
+      "cases": [
+        "STR-001",
+        "PAT-004"
+      ]
+    },
+    {
+      "id": "LAW2",
+      "kind": "定律",
+      "title": "分层经济：单位缺陷成本随层级陡增",
+      "impl": [
+        "scripts/结构体检.py"
+      ],
+      "cases": [
+        "STR-001",
+        "STR-002",
+        "WIR-004"
+      ]
+    },
+    {
+      "id": "LAW3",
+      "kind": "定律",
+      "title": "覆盖必要不充分",
+      "impl": [
+        "scripts/结构体检.py",
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "STR-001",
+        "MET-004"
+      ]
+    },
+    {
+      "id": "LAW4",
+      "kind": "定律",
+      "title": "门禁适配：强度超过成熟度会被绕过",
+      "impl": [
+        "scripts/成熟度.py",
+        "scripts/度量门.py",
+        "scripts/接线.py"
+      ],
+      "cases": [
+        "MAT-001",
+        "MAT-002",
+        "MET-006",
+        "WIR-003",
+        "PAT-005"
+      ]
+    },
+    {
+      "id": "LAW5",
+      "kind": "定律",
+      "title": "信噪比：Flaky 与重复反馈是噪声",
+      "impl": [
+        "scripts/度量.py",
+        "scripts/失效诊断.py"
+      ],
+      "cases": [
+        "MET-001",
+        "FAI-001"
+      ]
+    },
+    {
+      "id": "LAW6",
+      "kind": "定律",
+      "title": "逃逸守恒：e 衡量对真实缺陷的召回",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "DER-001",
+        "DER-002"
+      ]
+    },
+    {
+      "id": "LAW7",
+      "kind": "定律",
+      "title": "闭环增值：缺陷沉淀为用例与门禁",
+      "impl": [
+        "scripts/关闭问题.py",
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "CLS-004",
+        "MET-004",
+        "PAT-001",
+        "CLO-006"
+      ]
+    },
+    {
+      "id": "ST",
+      "kind": "度量",
+      "title": "状态向量 S(t) 七分量与归一化",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "MET-001",
+        "MET-002",
+        "DER-008"
+      ]
+    },
+    {
+      "id": "H",
+      "kind": "度量",
+      "title": "健康度 H = 加权和 + 三档分级",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "MET-001",
+        "MET-002"
+      ]
+    },
+    {
+      "id": "SKEL",
+      "kind": "度量",
+      "title": "骨架项 p/cΔ/e 缺失即 H=null",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "MET-003",
+        "DER-004",
+        "DER-005",
+        "DER-009"
+      ]
+    },
+    {
+      "id": "CTRL",
+      "kind": "度量",
+      "title": "控制律：越界给动作而非只报数",
+      "impl": [
+        "scripts/度量.py",
+        "scripts/接线.py"
+      ],
+      "cases": [
+        "MET-002"
+      ]
+    },
+    {
+      "id": "GOODHART",
+      "kind": "度量",
+      "title": "指标操纵：指标好看但逃逸率上升",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "MET-004"
+      ]
+    },
+    {
+      "id": "DE-e",
+      "kind": "口径",
+      "title": "e = 上线后发现 ÷ 已标注（禁用 stage 顶替）",
+      "impl": [
+        "scripts/度量.py",
+        "scripts/记录问题.py",
+        "scripts/补字段.py"
+      ],
+      "cases": [
+        "DER-001",
+        "DER-002",
+        "FIL-002"
+      ]
+    },
+    {
+      "id": "DE-c",
+      "kind": "口径",
+      "title": "cΔ = diff 新增行 ∩ 覆盖率语句行",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "DER-003",
+        "DER-004",
+        "DER-005",
+        "DER-006",
+        "DER-007"
+      ]
+    },
+    {
+      "id": "DE-d",
+      "kind": "口径",
+      "title": "d = 台账条数 ÷ 源码千行（测试不算分母）",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "DER-008",
+        "DER-009"
+      ]
+    },
+    {
+      "id": "DE-tau",
+      "kind": "口径",
+      "title": "τ = closed_at − at，缺则不可测",
+      "impl": [
+        "scripts/度量.py",
+        "scripts/关闭问题.py"
+      ],
+      "cases": [
+        "DER-010"
+      ]
+    },
+    {
+      "id": "LAYERS",
+      "kind": "结构",
+      "title": "分层统计：空槽位不得变成结论",
+      "impl": [
+        "scripts/接线.py",
+        "scripts/结构体检.py",
+        "scripts/巡检.py",
+        "scripts/失效诊断.py"
+      ],
+      "cases": [
+        "WIR-004",
+        "STR-004",
+        "PAT-006",
+        "PAT-008"
+      ]
+    },
+    {
+      "id": "TREND",
+      "kind": "度量",
+      "title": "S(t) 逐项趋势：H 掩盖单项恶化",
+      "impl": [
+        "scripts/巡检.py"
+      ],
+      "cases": [
+        "PAT-007"
+      ]
+    },
+    {
+      "id": "LOOPVAL",
+      "kind": "度量",
+      "title": "闭环增值率：关闭了但没沉淀",
+      "impl": [
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "MET-004",
+        "PAT-001"
+      ]
+    },
+    {
+      "id": "Q5",
+      "kind": "流程",
+      "title": "外环五问：能算标自动、不能算写需人工",
+      "impl": [
+        "scripts/巡检.py"
+      ],
+      "cases": [
+        "PAT-001",
+        "PAT-003"
+      ]
+    },
+    {
+      "id": "M1-M5",
+      "kind": "成熟度",
+      "title": "四级证据定级 + 自适应证据",
+      "impl": [
+        "scripts/成熟度.py"
+      ],
+      "cases": [
+        "MAT-001",
+        "MAT-002",
+        "MAT-003",
+        "MET-009"
+      ]
+    },
+    {
+      "id": "GATEFIT",
+      "kind": "成熟度",
+      "title": "门禁适配矩阵按请求强度投影",
+      "impl": [
+        "scripts/成熟度.py"
+      ],
+      "cases": [
+        "MET-006",
+        "WIR-003"
+      ]
+    },
+    {
+      "id": "F1",
+      "kind": "失效模式",
+      "title": "① 反馈断裂",
+      "impl": [
+        "scripts/失效诊断.py"
+      ],
+      "cases": [
+        "FAI-001",
+        "FAI-002"
+      ]
+    },
+    {
+      "id": "F2",
+      "kind": "失效模式",
+      "title": "② 结构倒挂",
+      "impl": [
+        "scripts/失效诊断.py",
+        "scripts/结构体检.py"
+      ],
+      "cases": [
+        "FAI-001",
+        "STR-002"
+      ]
+    },
+    {
+      "id": "F3",
+      "kind": "失效模式",
+      "title": "③ 门禁虚设",
+      "impl": [
+        "scripts/失效诊断.py"
+      ],
+      "cases": [
+        "FAI-003",
+        "PAT-005"
+      ]
+    },
+    {
+      "id": "F4",
+      "kind": "失效模式",
+      "title": "④ 指标操纵",
+      "impl": [
+        "scripts/失效诊断.py",
+        "scripts/度量.py"
+      ],
+      "cases": [
+        "FAI-001",
+        "MET-004"
+      ]
+    },
+    {
+      "id": "F5",
+      "kind": "失效模式",
+      "title": "⑤ 噪声淹没",
+      "impl": [
+        "scripts/失效诊断.py"
+      ],
+      "cases": [
+        "FAI-001"
+      ]
+    },
+    {
+      "id": "F6",
+      "kind": "失效模式",
+      "title": "⑥ 局部最优",
+      "impl": [
+        "scripts/失效诊断.py"
+      ],
+      "cases": [
+        "FAI-006",
+        "FAI-004"
+      ]
+    },
+    {
+      "id": "LAWS",
+      "kind": "定律体检",
+      "title": "七定律逐条体检表：成立/边界/不成立/不可测四态",
+      "impl": [
+        "scripts/巡检.py"
+      ],
+      "cases": [
+        "PAT-010",
+        "PAT-011"
+      ]
+    },
+    {
+      "id": "GAPREG",
+      "kind": "治理",
+      "title": "缺口登记必须可执行（补齐条件 + 三类状态），并进发布审计",
+      "impl": [
+        "scripts/理论覆盖.py",
+        "scripts/sync_publish.py",
+        "references/缺口清单.md"
+      ],
+      "cases": [
+        "COV-004",
+        "AUD-009"
+      ]
+    },
+    {
+      "id": "SHADOW",
+      "kind": "治理",
+      "title": "脚本内不得重复导入模块级名字（遮蔽会把异常变成崩溃）",
+      "impl": [
+        "scripts/运行全套测试.py"
+      ],
+      "cases": [
+        "IDE-002"
+      ]
+    }
   ]
 }

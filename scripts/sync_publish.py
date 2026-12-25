@@ -1096,12 +1096,14 @@ def audit_release(skill_root: Path) -> Dict[str, Any]:
     # 时，文档写得再全也是没落地的许诺。没有回归结果文件时判「未跑」，不算失败。
     cov_py = Path(__file__).with_name("理论覆盖.py")
     res_json = Path(__file__).with_name("测试与证据") / "结果.json"
+    _cov: Optional[Dict[str, Any]] = None
     if cov_py.exists() and res_json.exists():
         try:
             import subprocess as _sp
             _r = _sp.run([sys.executable, str(cov_py), "--json"], capture_output=True, text=True,
                          encoding="utf-8", errors="replace", timeout=120)
             _d = json.loads(_r.stdout or "{}")
+            _cov = _d
             add("AUD-7", bool(_d.get("ok")),
                 "理论覆盖 %s/%s 项（未钉住：%s；悬空用例：%s）"
                 % (_d.get("covered"), _d.get("total"),
@@ -1110,6 +1112,22 @@ def audit_release(skill_root: Path) -> Dict[str, Any]:
             add("AUD-7", False, "理论覆盖审计执行失败：%s" % exc)
     else:
         add("AUD-7", True, "无回归结果或覆盖脚本，跳过理论覆盖核对，不计为失败")
+
+    # AUD-8 缺口清单不许退化成空壳。AUD-7 说「已落地的都有用例钉住」，这句话单独
+    # 出现时会被读成「理论全落地」；所以还要有另一侧：多少条明确没落地、凭什么能补齐。
+    # 空行数够但补齐条件写「后续完善」的清单，比没有清单更误导，因此查内容不查行数。
+    kg = (_cov or {}).get("knownGaps") or {}
+    if _cov is None:
+        add("AUD-8", True, "无覆盖审计结果，跳过缺口清单核对，不计为失败")
+    elif not kg.get("present"):
+        add("AUD-8", False, "缺口清单缺失（references/缺口清单.md）：只剩 36/36，等于宣称理论全落地")
+    elif not kg.get("rows"):
+        add("AUD-8", False, "缺口清单存在但无可执行条目（rows=0）")
+    elif kg.get("problems"):
+        add("AUD-8", False, "缺口条目不可执行：%s" % "；".join(kg["problems"][:5]))
+    else:
+        add("AUD-8", True, "缺口 %d 条：均写明补齐条件并归入三类状态（本机不可测/未实现/待拍板）"
+            % kg["rows"])
 
     failed = [f["check"] for f in findings if not f["ok"]]
     return {"action": "audit", "status": "audit-pass" if not failed else "audit-fail",

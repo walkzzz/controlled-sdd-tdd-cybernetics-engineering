@@ -248,7 +248,6 @@ def test_format():
             r['exit_code'] == 0 and 'NOYAML_OK' in (r['stdout'] or ''), r,
             expected='NOYAML_OK（ubuntu runner 无 PyYAML 的真实路径）',
             actual=(r['stdout'] + r['stderr'])[-160:])
-    import re
     body = (SKILL / 'SKILL.md').read_text(encoding='utf-8')
     refs = set(re.findall(r'[`\(]\s*((?:references|assets)/[A-Za-z0-9_./\-]+)', body))
     missing = [r for r in sorted(refs) if not (SKILL / r).exists()]
@@ -356,8 +355,11 @@ def test_heal():
         rec('HEAL-002', '自愈', '删除gate.sh后 doctor --heal 自愈并PASS',
             r['exit_code'] == 0 and back, r, expected='0+文件恢复', actual=f"{r['exit_code']}/{back}")
         # H-003 恢复内容须与基线 sha256 一致
+        # 原先这里有一句函数内的 `import hashlib`，而模块顶部已经导入过。函数内的导入会
+        # 把 hashlib 变成**局部名**：一旦 `back` 为假（自愈真的失败了），后面每处
+        # hashlib 调用都抛 UnboundLocalError，整套测试当场崩，而不是老实记一条 FAIL——
+        # 恰恰在最需要报告的时刻崩掉。IDE-002 现在静态盯住这类遮蔽。
         if back:
-            import hashlib
             want = json.loads(mf.read_text(encoding='utf-8'))['files']['scripts/gate.sh']
             got = hashlib.sha256((root / 'scripts/gate.sh').read_bytes()).hexdigest()
             rec('HEAL-003', '自愈', '恢复结果与基线sha256一致', got == want, {'want': want, 'got': got})
@@ -2360,7 +2362,6 @@ def test_backfill_fields():
     如果哪天有人为了方便加了「按 stage 推 found_at」，FIL-001 不会发现——
     所以 FIL-003 专门把 derivedFrom 当作非法输入来测。
     """
-    import shutil
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)
         (p / '.csiv').mkdir(parents=True)
@@ -2490,6 +2491,95 @@ def test_theory_coverage():
         {'status': o3.get('status'), 'failed': o3.get('failed'), 'exit': r3['exit_code']},
         expected='audit-fail / failed 含 AUD-7', actual=str(o3.get('status')))
 
+    # 缺口清单最容易退化成空壳：表格还在、行数还对，但「补齐条件」写「后续完善」。
+    # 那种清单比没有更误导（读者以为已经登记清楚），所以按内容查，不按行数查。
+    cov_mod = _load_script('理论覆盖.py')
+    with tempfile.TemporaryDirectory() as d:
+        good = Path(d) / 'good.md'
+        good.write_text(
+            "# 缺口\n\n## 一、未实现（有理论、无代码）\n\n"
+            "| 项 | 理论依据 | 现状与证据 | 补齐条件 |\n|---|---|---|---|\n"
+            "| Flaky 采集 | 定律 5 | 只能人工填 | 需要一个重跑 N 次的采集包装脚本 |\n",
+            encoding='utf-8', newline='\n')
+        hollow = Path(d) / 'hollow.md'
+        hollow.write_text(
+            "## 一、其它\n\n| 项 | 现状与证据 | 补齐条件 |\n|---|---|---|\n"
+            "| A | 没做 | 后续完善 |\n| B | 没做 |  |\n",
+            encoding='utf-8', newline='\n')
+        g1 = cov_mod._gaps(good)
+        g2 = cov_mod._gaps(hollow)
+    rec('COV-004', '理论覆盖', '缺口清单查内容：空话与空条件被抓出，三类状态之外的小节也报',
+        g1['rows'] == 1 and not g1['problems']
+        and g2['rows'] == 2 and len(g2['problems']) >= 3,
+        {'goodRows': g1['rows'], 'goodProblems': g1['problems'],
+         'hollowRows': g2['rows'], 'hollowProblems': g2['problems']},
+        expected='合格 0 问题；空壳 ≥3 问题', actual=str(g2['problems']))
+
+    # AUD-8 是这次新接的那一段：缺口清单缺失/为空/空壳都必须 audit-fail，
+    # 否则「36/36」会单独出现在审计结论里，被读成理论全落地。
+    with tempfile.TemporaryDirectory() as d:
+        m = Path(d) / 'ok.json'
+        _wj(m, {"items": [{"id": "K1", "kind": "定律", "title": "占位", "impl": ["scripts/度量.py"],
+                           "cases": ["COV-001"]}]})
+        r4 = run(f'{PY} {q(SKILL/"scripts"/"sync_publish.py")} --mode audit',
+                 env={'CSIV_COVERAGE_MATRIX': str(m)})
+        o4 = json.loads(r4['stdout']) if r4['stdout'].strip().startswith('{') else {}
+    a8 = [f for f in (o4.get('findings') or []) if f.get('check') == 'AUD-8']
+    rec('AUD-009', '发布', '审计里 AUD-8 独立核对缺口清单（条数+可执行性）',
+        len(a8) == 1 and a8[0]['ok'] is True and '条' in a8[0]['detail'],
+        {'AUD-8': a8, 'failed': o4.get('failed')},
+        expected='AUD-8 ok 且报出缺口条数', actual=str(a8))
+
+
+def test_patrol_laws():
+    """PAT-010..011：七定律必须逐条落成可算的量，缺数据判「不可测」而不是「成立」。
+
+    这条最容易被写歪：定律是「总是对」的命题，于是很容易顺手给每条都盖「成立」的章——
+    那正好违背 A1（不可观测不能算健康）。所以两种项目都要跑：空项目里除门禁适配外
+    一条都不许成立；全数据的项目里四种结论（成立/边界/不成立/不可测）必须都出现过，
+    并且各自的判据能对上下面的真实数字。
+    """
+    pt = _load_script('巡检.py')
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        r = pt.inspect(p, 'b2b')
+        laws = {w['no']: w['verdict'] for w in r['laws']}
+    honest = [n for n in ('1', '2', '3', '5', '6', '7') if laws.get(n) != 'unmeasured']
+    rec('PAT-010', '巡检', '空项目：七定律 1/2/3/5/6/7 全判「不可测」，不许盖章成立',
+        len(r['laws']) == 7 and not honest and laws.get('4') in ('hold', 'unmeasured', 'violated'),
+        {'laws': laws, 'honest': honest},
+        expected='1/2/3/5/6/7 全 unmeasured', actual=str(laws))
+
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / 'docs').mkdir(parents=True)
+        (p / 'docs' / '准出判据.md').write_text("- cΔ ≥ 80%\n- tfb ≤ 10 分钟\n",
+                                               encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-12-18T00:00:00Z", "H": 0.25, "p": 0.98, "c": 0.92, "e": 0.01,
+             "tfb": 7200, "f": 0.02},
+            {"at": "2026-12-25T00:00:00Z", "H": 0.26, "p": 0.98, "c": 0.90, "e": 0.01,
+             "tfb": 7200, "f": 0.10}]})
+        _wj(p / '.csiv' / 'state.json', {"gate_mode": "alarm",
+                                         "gate_hits": {"blocked": 0, "false": 1}})
+        _wj(p / '.csiv' / 'issues.json', {"issues": [
+            {"id": "X", "status": "closed", "resolution": "改了个判断条件"},
+            {"id": "Y", "status": "closed", "resolution": "调了一下顺序"}]})
+        _wj(p / '.csiv' / 'layers.json', {
+            "unit": {"count": 200, "minutes": 4, "asserts": 600},
+            "api": {"count": 20, "minutes": 5, "asserts": 60},
+            "e2e": {"count": 2, "minutes": 10, "asserts": 6}})
+        r2 = pt.inspect(p, 'b2b')
+        laws2 = {w['no']: w['verdict'] for w in r2['laws']}
+        rep = pt.render(r2)
+    rec('PAT-011', '巡检', '全数据：Δt=5 天判边界、f=0.10 与沉淀率 0 判不成立、缺口不误判',
+        laws2.get('1') == 'edge' and laws2.get('2') == 'hold' and laws2.get('3') == 'hold'
+        and laws2.get('5') == 'violated' and laws2.get('6') == 'hold' and laws2.get('7') == 'violated'
+        and '七定律体检' in rep and '不可测不是成立' in rep,
+        {'laws': laws2, 'hasSection': '七定律体检' in rep},
+        expected='1=边界 2/3/6=成立 5/7=不成立', actual=str(laws2))
+
 
 def test_close_bridge():
     """CLO-005..006：三档只读分诊 + 关闭后 τ 必须真的算得出来。
@@ -2548,6 +2638,46 @@ def test_close_bridge():
         expected='两边 closed + τ 有值', actual=str(tau.get('tau')))
 
 
+def test_import_shadow():
+    """IDE-002：函数内重复导入一个模块级已导入的名字，会在该函数里「遮蔽」它。
+
+    这不是代码风格问题，而是会吞掉报告的缺陷：`import hashlib` 写在某个 `if` 分支里，
+    hashlib 在整个函数作用域内都变成局部名；分支没走到，后面每处调用都抛
+    UnboundLocalError。HEAL-003 就是这样——**自愈真正失败的那一刻**，整套测试崩掉，
+    留下 traceback 而不是一条 FAIL。最需要报告的时候反而没有报告，正是本技能要防的事。
+    """
+    import ast
+    problems = []
+    for f in sorted((SKILL / 'scripts').glob('*.py')):
+        try:
+            tree = ast.parse(f.read_text(encoding='utf-8'))
+        except SyntaxError as exc:
+            problems.append('%s: 语法错误，无法静态检查（%s）' % (f.name, exc))
+            continue
+        top = set()
+        for n in tree.body:
+            if isinstance(n, ast.Import):
+                top |= {a.asname or a.name.split('.')[0] for a in n.names}
+            elif isinstance(n, ast.ImportFrom):
+                top |= {a.asname or a.name for a in n.names}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for n in ast.walk(fn):
+                names = []
+                if isinstance(n, ast.Import):
+                    names = [a.asname or a.name.split('.')[0] for a in n.names]
+                elif isinstance(n, ast.ImportFrom):
+                    names = [a.asname or a.name for a in n.names]
+                for nm in names:
+                    if nm in top:
+                        problems.append('%s:%d %s() 内重复导入 %s（遮蔽模块级同名对象）'
+                                        % (f.name, n.lineno, fn.name, nm))
+    rec('IDE-002', '静态检查', '脚本内不得重复导入模块级已导入的名字（遮蔽会让异常变成崩溃）',
+        not problems, {'problems': problems[:6], 'count': len(problems)},
+        expected='无遮蔽', actual='无' if not problems else str(problems[:3]))
+
+
 def main():
     _utf8_stdio()
     out = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / '测试与证据/结果.json')
@@ -2581,8 +2711,10 @@ def main():
     test_layer_bridge_gaps()
     test_backfill_fields()
     test_theory_coverage()
+    test_patrol_laws()
     test_close_bridge()
     test_license_terms()
+    test_import_shadow()
     test_line_endings()
     test_retro_close()
     test_exit_contract()
