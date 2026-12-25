@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.4.25
+  version: 1.4.26
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.4.25
+version: 1.4.26
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -226,3 +226,9 @@ $b  = "C:\Program Files\Git\bin\bash.exe"
 - **提交前守门**：`git config core.hooksPath .githooks`，钩子在提交前跑 `heal.sh verify`，
   基线不一致就拒绝提交并打印修法。血泪来源：改了脚本没重跑 `snapshot` 就 push，
   本地 `git status` 干净、CI 上却立刻报 drift 3 条。
+- **`status: offline` ≠ 「远端没有这个技能」**：`skillhub search` 可能单次失败
+  （实测 stderr 只有 `⚠️ community: search request failed`），此时 `remote_version()` 会回落到
+  `https://api.skillhub.cn/api/v1/skills/{slug}?namespace={ns}` 取 `latestVersion.version`；
+  **两条通道都失败**才返回未知（原因里同时写两条的错因）。看到 `offline` 时不要据此重发或升版，
+  先看 `remote_source` 是 `skillhub search` 还是 `api 详情`；判「该不该发布」以 `--mode check` 的
+  `status` 为准（`up-to-date` / `publish-available`），不要用 `remote: null` 反推远端缺失。
