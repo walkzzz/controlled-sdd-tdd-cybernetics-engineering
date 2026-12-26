@@ -2267,6 +2267,80 @@ def test_tune_thresholds():
         actual='%s %s' % (sts, o.get('status')))
 
 
+    # ADJ-018..019：同一处状态被抹掉两次，问题就不在「一致性检查」而在「谁在写」（v1.41.0）。
+    # 重建照做（值该恢复），但必须报 state-churn 并留下差异快照——否则两周后只剩一句「曾经不一致」。
+    def _wipe_b2b(p):
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "financial",
+                                             "byRisk": {"financial": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+
+    # ADJ-018：第二次重建同一调整 -> state-churn（退 3），且日志带 active/recorded 差异快照
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _wipe_b2b(p)
+        r1 = run(f'{PY} {q(tune)} {q(p)} --rebuild --risk b2b --json')
+        o1 = json.loads(r1['stdout'])
+        _wipe_b2b(p)                      # 模拟另一个写入者又把槽抹了
+        r2 = run(f'{PY} {q(tune)} {q(p)} --rebuild --risk b2b --json')
+        o2 = json.loads(r2['stdout'])
+        last = json.loads((p / '.csiv' / 'thresholds-log.jsonl').read_text(
+            encoding='utf-8').strip().splitlines()[-1])
+    rec('ADJ-018', '调参·重建', '同一调整被重建第二次 -> state-churn 退 3（有别的写入者），并留差异快照',
+        o1['status'] == 'rebuilt' and r1['exit_code'] == 0
+        and o2['status'] == 'state-churn' and o2.get('rebuilt') is True
+        and o2.get('churnCount') == 2 and r2['exit_code'] == 3
+        and set((last.get('snapshot') or {}).get('diffDims') or []) == {'c', 'e', 'f', 'tfb'},
+        {'first': o1.get('status'), 'second': o2.get('status'),
+         'churn': o2.get('churnCount'), 'snap': (last.get('snapshot') or {}).get('diffDims')},
+        expected='rebuilt/0 -> state-churn/3，快照 diffDims=c/e/f/tfb 四项差异',
+        actual='%s -> %s' % (o1.get('status'), o2.get('status')))
+
+    # ADJ-019：复核独立看得见「反复被改」（不靠人再跑一次 --rebuild 才发现）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        with (p / '.csiv' / 'thresholds-log.jsonl').open('a', encoding='utf-8', newline='\n') as f:
+            for i in (1, 2):
+                f.write(json.dumps({"schema": 1, "status": "rebuild", "risk": "b2b",
+                                    "before": B4, "thresholds": A4,
+                                    "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具",
+                                    "snapshot": {"active": {"c": 0.85}, "recorded": A4,
+                                                 "diffDims": ["c"]}},
+                                   ensure_ascii=False) + "\n")
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+    rec('ADJ-019', '调参复核', '重建 ≥2 次 -> 复核直接判 state-churn 退 3，不拿会被抹掉的值下结论',
+        r['exit_code'] == 3 and o['status'] == 'state-churn'
+        and o['reviews'][0]['status'] == 'state-churn'
+        and o['reviews'][0]['rebuildCount'] == 2
+        and o['churns'] == ['2026-11-01T00:00:00Z'],
+        {'exit': r['exit_code'], 'status': o.get('status'),
+         'count': o['reviews'][0].get('rebuildCount')},
+        expected='state-churn / exit 3 / rebuildCount=2',
+        actual='%s exit=%s' % (o.get('status'), r['exit_code']))
+
+    # ADJ-020：多档全貌是「看」不是「判」——不许在这里替任何一档下结论（退 0），只有状态文件读不懂才退 3
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        r1 = run(f'{PY} {q(tune)} {q(p)} --slots --json')
+        o1 = json.loads(r1['stdout'])
+        (p / '.csiv' / 'thresholds.json').write_text('{这不是 JSON', encoding='utf-8')
+        r2 = run(f'{PY} {q(tune)} {q(p)} --slots --json')
+        o2 = json.loads(r2['stdout'])
+    rec('ADJ-020', '调参·多档全貌', '--slots 只报不改：正常退 0、状态文件坏退 3，且逐档给出是否生效',
+        r1['exit_code'] == 0 and o1['status'] == 'ok'
+        and o1['slots']['b2b']['inEffect'] is True and o1['slots']['b2b']['adjusted'] == 1
+        and r2['exit_code'] == 3 and o2.get('status') == 'state-corrupt',
+        {'exit1': r1['exit_code'], 'exit2': r2['exit_code'], 'status2': o2.get('status')},
+        expected='ok/0 -> state-corrupt/3',
+        actual='%s/%s -> %s/%s' % (o1.get('status'), r1['exit_code'],
+                                   o2.get('status'), r2['exit_code']))
+
+
 def test_patrol_tune_review():
     """TNR-001..004：巡检必须主动问「上次调阈值管用没」，且分清「要动手」与「还不到时候」。
 
@@ -2410,6 +2484,77 @@ def test_patrol_tune_review():
         actual=str(tr.get('status')))
 
 
+    # TNR-007：反复被改要进偏差（「同一处分歧复发=根因没除，不是检查不够」），并拦升档
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                             "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z",
+                             "basis": "夹具"}, ensure_ascii=False)]
+        for _ in (1, 2):
+            lines.append(json.dumps({"schema": 1, "status": "rebuild", "risk": "b2b",
+                                     "before": B4, "thresholds": A4,
+                                     "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具",
+                                     "snapshot": {"active": {"c": 0.85}, "recorded": A4,
+                                                  "diffDims": ["c"]}}, ensure_ascii=False))
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text("\n".join(lines) + "\n",
+                                                          encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": A4}},
+                                             "thresholds": A4})
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-08T00:00:00Z", "week": "2026-W45", "H": 0.20, "band": "healthy",
+             "c": 0.86, "e": 0.05, "tfb": 8.0, "f": 0.01},
+            {"at": "2026-11-15T00:00:00Z", "week": "2026-W46", "H": 0.20, "band": "healthy",
+             "c": 0.88, "e": 0.05, "tfb": 8.0, "f": 0.01}]})
+        r = pt.inspect(p, 'b2b')
+        items = [f['item'] for f in r['findings']]
+        tr = r.get('tuneReview') or {}
+        mat = r['maturity']
+    rec('TNR-007', '巡检·调参复核', '状态被反复抹掉 -> 偏差「阈值状态反复被改」+ 成熟度 pending-action 拦升档',
+        '阈值状态反复被改' in items and tr.get('status') == 'state-churn'
+        and mat.get('thresholdDiscipline') == 'pending-action' and mat.get('upgradeBlocked') is True,
+        {'items': items, 'status': tr.get('status'), 'disc': mat.get('thresholdDiscipline')},
+        expected='findings 含「阈值状态反复被改」/ pending-action / 拦升档',
+        actual='%s %s' % (tr.get('status'), mat.get('thresholdDiscipline')))
+
+    # TNR-008：多档全貌——本档判定只认本档，但别档「调过却没生效」必须出现在周报与脚注里
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text("\n".join([
+            json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                        "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具"},
+                       ensure_ascii=False),
+            json.dumps({"schema": 1, "status": "relax", "risk": "financial",
+                        "before": {"c": 0.90}, "thresholds": {"c": 0.85},
+                        "changedAt": "2026-11-10T00:00:00Z", "basis": "夹具"},
+                       ensure_ascii=False)]) + "\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": A4}},
+                                             "thresholds": A4})
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-08T00:00:00Z", "week": "2026-W45", "H": 0.20, "band": "healthy",
+             "c": 0.86, "e": 0.05, "tfb": 8.0, "f": 0.01},
+            {"at": "2026-11-15T00:00:00Z", "week": "2026-W46", "H": 0.20, "band": "healthy",
+             "c": 0.88, "e": 0.05, "tfb": 8.0, "f": 0.01}]})
+        r = pt.inspect(p, 'b2b')
+        md = pt.render(r)
+        notes = ' '.join((r.get('historyVerification') or {}).get('notes') or [])
+        slots = (r.get('thresholdSlots') or {}).get('slots') or {}
+        items = [f['item'] for f in r['findings']]
+    rec('TNR-008', '巡检·多档全貌', '周报列出各档覆盖：b2b 生效、financial 未生效；别档的事只记账不打断本档',
+        '阈值覆盖：' in md and 'b2b 调过 1 次' in md and 'financial 调过 1 次' in md
+        and '**未生效**' in md and '阈值覆盖 · financial 档' in notes
+        and slots.get('financial', {}).get('inEffect') is False
+        and slots.get('b2b', {}).get('inEffect') is True
+        and not any('financial' in x for x in items),
+        {'md_has': '阈值覆盖：' in md, 'slots': {k: v.get('inEffect') for k, v in slots.items()},
+         'notes': notes[:80], 'items': items},
+        expected='周报两档并列 / b2b 生效 / financial 未生效 / 只进脚注',
+        actual=str({k: v.get('inEffect') for k, v in slots.items()}))
+
+
 def test_maturity_threshold_discipline():
     """TMD-001..004：M4「按逃逸率调阈值」要证据，不是「调过阈值」。
 
@@ -2539,6 +2684,33 @@ def test_maturity_threshold_discipline():
          'note': (disc.get('note') or '')[:60]},
         expected="ok / unreviewedChain=1 / note 含「链未验证」/ 不拦",
         actual=str(disc.get('status')))
+
+
+    # TMD-007：反复被改 -> pending-action 拦升档；同时钉住「重建记录不算新调整」——
+    # 1.41.0 前把 rebuild 元事件数进分母，3 次调整会被读成 5 次，且 by_at 覆盖会把 churn 读成 re-materialized。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, [{"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"},
+                {"schema": 1, "status": "rebuild", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具",
+                 "snapshot": {"active": {"c": 0.85}, "recorded": A4, "diffDims": ["c"]}},
+                {"schema": 1, "status": "rebuild", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具",
+                 "snapshot": {"active": {"c": 0.85}, "recorded": A4, "diffDims": ["c"]}}],
+            post=[("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-007', '成熟度·阈值纪律', '反复被改 -> pending-action 拦升档；重建记录不计入调整分母',
+        disc.get('status') == 'pending-action' and disc.get('churn') == 1
+        and disc.get('adjusted') == 1 and a.get('upgradeBlocked') is True
+        and '有人' in (disc.get('note') or ''),
+        {'status': disc.get('status'), 'churn': disc.get('churn'),
+         'adjusted': disc.get('adjusted'), 'blocked': a.get('upgradeBlocked')},
+        expected='pending-action / churn=1 / adjusted=1（不是 3）/ blocked',
+        actual='%s churn=%s adj=%s' % (disc.get('status'), disc.get('churn'),
+                                       disc.get('adjusted')))
 
 
 def test_tune_review_risk_scope():

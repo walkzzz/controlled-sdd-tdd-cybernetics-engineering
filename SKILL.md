@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.40.0
+  version: 1.41.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.40.0
+version: 1.41.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -380,6 +380,22 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations, inacti
 
 - 巡检进偏差「调整链未验证」，文案给出可做的动作（写进复盘、别再往上叠）。
 - 定级里 `thresholdDiscipline.unreviewedChain` 只点名、**不拦升档**——那两次调整已经发生，补不回来；拿历史事实永久卡住升级，只会逼人把日志删掉。但静默吞掉更坏：它会让下一个 M4 又是一份自己发的。
+
+**同一条调整被重建两次，问题就不在「一致性」而在「谁在写」**。`--rebuild` 能把值恢复，但恢复**不等于**没人再抹：第二次重建同一条调整，说明有另一个写入者在改同一个 `thresholds.json`（另一条流水线 / 手改 / 分支合并 / 同步脚本回灌）。这时再判「有效/无效」，结论都压在随时会被抹掉的值上，判了也是白判。所以：
+
+- 重建前先数「同 (档, `changedAt`) 的历史 rebuild 条数」：首次 → 正常 `rebuilt` 退 0；**已有前次 → `state-churn` 退 3**，仍照做重建（值该恢复），但把冲突摆到台面上。
+- 每条 rebuild 日志带 `snapshot = {active, recorded, activeChangedAt, diffDims}`：两周后「曾经不一致」这句话才能被复核，`diffDims` 直接告诉你是哪几个维度被改回去了。
+- `--review` 独立认得这件事（不必等人再跑一次 `--rebuild`）：某条记录被重建 ≥2 次 → 该条判 `state-churn`、不评价，顶层状态按 `need > churn > inactive > short > partial > risk-mismatch > chain > marginal > effective > not-due` 让位，**退 3**。
+- 巡检进偏差「阈值状态反复被改」并写明「先查谁在写」；定级里 churn 计入 `pending-action`（拦升档）——状态反复被抹掉时，「按逃逸率调阈值」这句承诺随时可能不成立。
+- **重建记录不算一次调整**：定级分母只数真调整（`rollback`/`rebuild` 都剔除）。这条曾是缺陷——把 rebuild 元事件数进分母，3 次调整会被读成 5 次，「都复核过」永远不成立；同一个 `changedAt` 上的 `re-materialized` 脚注还会覆盖掉 `state-churn`，把「有人在抢文件」读成 `absent`。
+
+**多档全貌：被判的只有本档，但别档的状态必须先看见**。纪律是「换档位不许拿别档的调整判本档」，实现上很容易走成另一头——眼睛只盯本档，别档的调整烂在盘里没人管。`slots_overview()` 逐档给出 `{adjusted, lastChangedAt, hasSlot, inEffect, thresholds}`，周报固定一行：
+
+```
+阈值覆盖：b2b 调过 2 次（最近 2026-11-01，生效）；financial 调过 1 次（最近 2026-11-10，**未生效**）
+```
+
+「调过但未生效」加粗——那是一个**正在腐烂的状态**，只是不在当前这次判定的责任范围内。别档的事**只进脚注**（`historyVerification.notes`），不打断本档结论、不冒充本档偏差：把别档的问题塞进本档 findings，人就学会了忽略 findings。
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 

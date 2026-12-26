@@ -216,13 +216,23 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
     except Exception as exc:                       # noqa: BLE001 - 定级不能因为复核失败而崩
         return dict(out, status="unknown", note="复核不可用：%s" % exc)
 
-    real = [a for a in log if not a.get("_corrupt") and a.get("status") != "rollback"]
+    # 重建记录是**元事件**：它证明「有人把值重新落盘」，不证明「又调了一次阈值」。
+    # 数进分母会把 3 次调整算成 5 次（1.41.0 前就是这么算的），两档项目的「都复核过」永远不成立。
+    real = [a for a in log if not a.get("_corrupt")
+            and a.get("status") not in ("rollback", "rebuild")]
     # 已回滚 / 已被同档后一次调整取代的记录不算「现役调整」：数进分母会让「都复核过」永远不成立，
     # 而它们其实已经被处理掉了（处理掉不等于没处理）。
-    by_at = {r.get("changedAt"): r.get("status") for r in (rev.get("reviews") or [])}
+    # 注意：重建记录会为同一个 changedAt 产出 re-materialized 复核项，用 dict 覆盖会把它当成
+    # 「这条调整已被处理」，所以这里跳过 re-materialized 的复核项，只看调整本身那条。
+    by_at: Dict[Any, Any] = {}
+    for r in (rev.get("reviews") or []):
+        if r.get("status") == "re-materialized":
+            continue
+        by_at.setdefault(r.get("changedAt"), r.get("status"))
     real = [a for a in real if by_at.get(a.get("changedAt")) not in
             ("superseded", "rolled-back", "unreviewed-chain", "re-materialized")]
     chain = [r for r in (rev.get("reviews") or []) if r.get("status") == "unreviewed-chain"]
+    churn = [r for r in (rev.get("reviews") or []) if r.get("status") == "state-churn"]
     if not real:
         return out
     without = [a for a in real if not str(a.get("basis") or "").strip()]
@@ -236,7 +246,7 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         status = "no-basis"
         note = ("%d 次调整没写依据：没有依据的调整两周后无法判断该保留还是回滚，"
                 "等于把阈值当心情" % len(without))
-    elif pending or inactive:
+    elif pending or inactive or churn:
         status = "pending-action"
         bits = []
         if pending:
@@ -245,6 +255,9 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         if inactive:
             bits.append("%d 次调整只有记录、没有生效（%s）"
                         % (len(inactive), "、".join(str(r.get("changedAt")) for r in inactive[:3])))
+        if churn:
+            bits.append("%d 次调整的状态被反复抹掉（%s）——有人在抢同一个文件"
+                        % (len(churn), "、".join(str(r.get("changedAt")) for r in churn[:3])))
         note = ("；".join(bits) + "：升档前必须先回滚/升级/重建，"
                 "否则「按逃逸率调阈值」这句话没有兑现")
     elif real and len(done) == len(real) and all(r.get("status") == "effective" for r in done):
@@ -268,8 +281,8 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
 
     return {"status": status, "adjusted": len(real), "reviewed": len(done),
             "unreviewed": len(waiting), "withoutBasis": len(without),
-            "notInEffect": len(inactive), "unreviewedChain": len(chain),
-            "pendingAction": [r.get("changedAt") for r in pending + inactive], "note": note}
+            "notInEffect": len(inactive), "unreviewedChain": len(chain), "churn": len(churn),
+            "pendingAction": [r.get("changedAt") for r in pending + inactive + churn], "note": note}
 
 
 def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

@@ -447,6 +447,16 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
         tune = _load("调参.py").review_adjustments(project, risk=risk)
     except Exception as exc:                     # noqa: BLE001 - 复核失败不能带崩巡检
         tune = {"status": "unavailable", "reason": str(exc), "reviews": []}
+    # 多档全貌：本档判定只看本档（刻意的），但别档调过几次、是否还生效必须有人看得见。
+    try:
+        slots_ov = _load("调参.py").slots_overview(project)
+    except Exception as exc:                     # noqa: BLE001
+        slots_ov = {"status": "unavailable", "reason": str(exc), "slots": {}}
+    for rk, sv in (slots_ov.get("slots") or {}).items():
+        if rk != risk and (sv.get("adjusted") or 0) > 0 and not sv.get("inEffect"):
+            history_note.append("阈值覆盖 · %s 档：调过 %d 次、最近 %s，但当前生效值不是它"
+                                "（别档的事，不打断本档判定，先记账）"
+                                % (rk, sv.get("adjusted"), sv.get("lastChangedAt")))
     for rv in (tune.get("reviews") or []):
         dims = rv.get("dims") or {}
         what = "、".join("%s=%.4f（新阈值 %.4f）" % (k, v.get("observed"), v.get("after"))
@@ -468,6 +478,16 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                        "`调参.py --rebuild` 按日志重建生效值（保留原时间线），别手改 JSON"
                                        % (rv.get("changedAt"), rv.get("activeChangedAt") or "无任何生效槽"),
                              "basis": "控制律③：记录与生效状态必须一致（纸面调整不算调整）"})
+        elif rv.get("status") == "state-churn":
+            sn = rv.get("snapshot") or {}
+            findings.append({"item": "阈值状态反复被改",
+                             "detail": "%s 那次调整已被重建 %d 次（差异维度：%s）：值被反复抹掉，"
+                                       "说明有别的写入者在改同一个 .csiv/thresholds.json。"
+                                       "先查是谁在写（另一条流水线 --apply / 手改 / 分支合并），"
+                                       "停掉再重建——否则每周都会重演"
+                                       % (rv.get("changedAt"), rv.get("rebuildCount") or 0,
+                                          "、".join(sn.get("diffDims") or []) or "—"),
+                             "basis": "控制律③：同一处分歧复发=根因没除，不是检查不够"})
         elif rv.get("status") == "unreviewed-chain":
             findings.append({"item": "调整链未验证",
                              "detail": "%s 那次调整距下一次只隔 %s 天、其间 %d 周观测就被取代："
@@ -536,7 +556,11 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                            "rollbackCandidates": tune.get("rollbackCandidates") or [],
                            "escalations": tune.get("escalations") or [],
                            "inactive": tune.get("inactive") or [],
+                           "churns": tune.get("churns") or [],
                            "unreviewedChain": tune.get("unreviewedChain") or []},
+            "thresholdSlots": {"status": slots_ov.get("status"),
+                               "slotCount": slots_ov.get("slotCount"),
+                               "slots": slots_ov.get("slots") or {}},
             "laws": laws, "quarantine": quar, "mutation": mutation,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
@@ -579,12 +603,25 @@ def render(r: Dict[str, Any]) -> str:
                "escalate": "**有收紧无效的调整，需停线/升级**",
                "not-in-effect": "**日志里的调整没在生效（状态丢失），需重建**",
                "chain-unverified": "**有调整在复核窗口打开前就被取代（链未验证）**",
+               "state-churn": "**阈值状态被反复抹掉（有人在抢同一个文件），先查写入者**",
                "insufficient-post": "调整后观测不足两周，暂不评价",
                "not-due": "调整未满两周，复核未到期",
                "no-adjustments": "从未调整过阈值（按档位起点判）",
                "unavailable": "无法复核（%s）" % (tr.get("status") or "无")}.get(
                    tr.get("status"), "复核状态未知（%s）" % (tr.get("status") or "无"))
-    L += ["阈值调整复核：%s" % tr_line, "",
+    slots_ov_r = r.get("thresholdSlots") or {}
+    parts = []
+    for rk, sv in sorted((slots_ov_r.get("slots") or {}).items()):
+        if not (sv.get("adjusted") or sv.get("hasSlot")):
+            parts.append("%s 未调过" % rk)
+        else:
+            parts.append("%s 调过 %d 次（最近 %s，%s）"
+                         % (rk, sv.get("adjusted") or 0,
+                            (sv.get("lastChangedAt") or "—")[:10],
+                            "生效" if sv.get("inEffect") else "**未生效**"))
+    L += ["阈值调整复核：%s" % tr_line,
+          "阈值覆盖：%s" % ("；".join(parts) if parts else "本项目没有任何档位的调整"),
+          "",
           "## 结构（定律 2）", "",
           ("未提供分层统计，形状不判定。" if r["structure"].get("status") == "unmeasured" else
            ("分层统计已就位但没填数（%s）：形状不判定，回去把 count/minutes/asserts 填上。"

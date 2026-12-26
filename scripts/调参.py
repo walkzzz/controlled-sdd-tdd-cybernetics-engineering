@@ -317,6 +317,12 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
         if a.get("_corrupt") or a.get("status") in ("rollback", "rebuild"):
             continue
         latest_by_risk[str(a.get("risk") or "")] = a.get("changedAt")
+    # 同一处调整被重建 ≥2 次 = 有别的写入者在改同一个文件。这不是「一致性」问题，是「谁在写」问题：
+    # 再判「有效/无效」都建立在会被抹掉的值上，所以先报冲突，不评价。
+    rebuilds: Dict[Any, List[Dict[str, Any]]] = {}
+    for a in log:
+        if a.get("status") == "rebuild" and not a.get("_corrupt"):
+            rebuilds.setdefault(a.get("changedAt"), []).append(a)
     reviews: List[Dict[str, Any]] = []
     for adj in log:
         if adj.get("_corrupt"):
@@ -343,6 +349,16 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
                             "note": "这条调整已被回滚记录撤销：阈值已写回旧值，不再评价"})
             continue
         latest = latest_by_risk.get(rec_risk)
+        rb_here = rebuilds.get(adj.get("changedAt")) or []
+        if len(rb_here) >= 2:
+            snap = next((r.get("snapshot") for r in reversed(rb_here)
+                         if isinstance(r.get("snapshot"), dict)), {})
+            reviews.append({"status": "state-churn", "changedAt": adj.get("changedAt"),
+                            "rebuildCount": len(rb_here), "snapshot": snap,
+                            "note": "这条调整已被重建 %d 次：值被反复抹掉，说明有别的写入者在改同一个"
+                                    "thresholds.json（另一条流水线 / 手改 / 分支合并）。"
+                                    "先查谁在写，再谈这条调整有没有用" % len(rb_here)})
+            continue
         if latest and latest != adj.get("changedAt"):
             # 「被取代」有两种，必须分开：等到 14 天窗口再被取代（复核过了，只是结论被推翻），
             # 与「窗口还没打开就被下一次盖掉」（这条调整从未被验证——调了又调，全靠感觉）。
@@ -453,10 +469,13 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
 
     need = [r for r in reviews if r["status"] in ("rollback-needed", "escalate")]
     inactive = [r for r in reviews if r["status"] == "not-in-effect"]
+    churn = [r for r in reviews if r["status"] == "state-churn"]
     chain = [r for r in reviews if r["status"] == "unreviewed-chain"]
     short = [r for r in reviews if r["status"] == "insufficient-post"]
     if need:
         status = "rollback-needed" if any(r["status"] == "rollback-needed" for r in need) else "escalate"
+    elif churn:
+        status = "state-churn"
     elif inactive:
         status = "not-in-effect"
     elif short:
@@ -477,6 +496,7 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
             "rollbackCandidates": [r["changedAt"] for r in reviews if r["status"] == "rollback-needed"],
             "escalations": [r["changedAt"] for r in reviews if r["status"] == "escalate"],
             "inactive": [r["changedAt"] for r in inactive],
+            "churns": [r["changedAt"] for r in churn],
             "unreviewedChain": [r["changedAt"] for r in chain]}
 
 
@@ -546,6 +566,15 @@ def rebuild(project: Path, risk: str, note: str = "") -> Dict[str, Any]:
     if got and all(k in got and abs(float(got[k]) - v) <= 1e-9 for k, v in valid.items()):
         return {"status": "nothing-to-rebuild", "changedAt": src.get("changedAt"),
                 "note": "生效值已经是这条调整：不需要重建"}
+    # 反复重建 = 有人/有进程在和本脚本抢同一个文件。重建照做（值该恢复），但必须把它抬出来：
+    # 同一处状态被抹掉两次，问题就不在「一致性检查」，而在「谁在写」。
+    prev_rb = [a for a in log if a.get("status") == "rebuild" and str(a.get("risk") or "") == risk
+               and a.get("changedAt") == src.get("changedAt")]
+    snapshot = {"active": dict(got), "recorded": dict(valid),
+                "activeChangedAt": (slot or {}).get("changedAt"),
+                "diffDims": sorted(k for k in valid
+                                   if k not in got or abs(float(got[k]) - valid[k]) > 1e-9)}
+    churn = bool(prev_rb)
     payload = {"risk": risk, "thresholds": valid,
                "before": src.get("before") if isinstance(src.get("before"), dict) else {},
                "changedAt": src.get("changedAt"),
@@ -558,12 +587,58 @@ def rebuild(project: Path, risk: str, note: str = "") -> Dict[str, Any]:
     _append_log(project, {"schema": 1, "status": "rebuild", "risk": risk,
                           "before": payload["before"], "thresholds": valid,
                           "changedAt": src.get("changedAt"), "basis": payload["basis"],
-                          "note": note,
+                          "note": note, "snapshot": snapshot,
                           "rebuiltAt": _now().strftime("%Y-%m-%dT%H:%M:%SZ"),
                           "appliedBy": "scripts/调参.py"})
-    return {"status": "rebuilt", "changedAt": src.get("changedAt"), "risk": risk,
-            "thresholds": valid, "path": wr["path"], "preserved": wr["preserved"],
-            "note": "生效值已按日志重建；时间线保持原样（没有偷续冷却期）"}
+    out: Dict[str, Any] = {"status": "rebuilt", "changedAt": src.get("changedAt"), "risk": risk,
+                           "thresholds": valid, "path": wr["path"], "preserved": wr["preserved"],
+                           "snapshot": snapshot,
+                           "note": "生效值已按日志重建；时间线保持原样（没有偷续冷却期）"}
+    if churn:
+        out["status"] = "state-churn"
+        out["rebuilt"] = True
+        out["churnCount"] = len(prev_rb) + 1
+        out["note"] = ("生效值第 %d 次被重建（同一 %s 的调整）：值已恢复，但这说明有别的写入者"
+                       "在改同一个 .csiv/thresholds.json（另一条流水线 --apply / 手改 / 分支合并）。"
+                       "先停掉那个写入者，否则下周还是这样"
+                       % (len(prev_rb) + 1, src.get("changedAt")))
+    return out
+
+
+def slots_overview(project: Path) -> Dict[str, Any]:
+    """各风险档的覆盖全貌：调过几次、最近一次、还在不在生效。
+
+    为什么需要它：`--review` 与巡检都按**当前档**看（那是刻意的），于是多档项目只看得见自己那一格——
+    别档调过 3 次、最近一次还丢了，报告里一个字都没有。分档看是判断，合起来看才是治理。
+    """
+    me = _load("度量.py")
+    doc, err = _read_state(project)
+    if err:
+        return {"status": "state-corrupt", "reason": err, "slots": {}}
+    slots = me.threshold_slots(doc)
+    log = _read_log(project)
+    counts: Dict[str, int] = {}
+    last: Dict[str, Any] = {}
+    for a in log:
+        if a.get("_corrupt") or a.get("status") in ("rollback", "rebuild"):
+            continue
+        r = str(a.get("risk") or "")
+        counts[r] = counts.get(r, 0) + 1
+        last[r] = a
+    out: Dict[str, Any] = {}
+    for r in sorted(set(slots) | set(counts)):
+        slot = slots.get(r) or {}
+        rec = last.get(r) or {}
+        rec_th = rec.get("thresholds") if isinstance(rec.get("thresholds"), dict) else {}
+        slot_th = slot.get("thresholds") if isinstance(slot.get("thresholds"), dict) else {}
+        same = bool(rec_th) and all(k in slot_th and abs(float(slot_th[k]) - float(v)) <= 1e-9
+                                   for k, v in rec_th.items())
+        out[r] = {"adjusted": counts.get(r, 0),
+                  "lastChangedAt": rec.get("changedAt") or slot.get("changedAt"),
+                  "hasSlot": bool(slot), "inEffect": bool(slot) and same,
+                  "thresholds": slot_th or None}
+    return {"status": "ok", "slots": out, "slotCount": len(slots),
+            "adjustedRisks": sorted(counts)}
 
 
 def apply_proposal(project: Path, prop: Dict[str, Any], note: str = "") -> Dict[str, Any]:
@@ -619,6 +694,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--rollback", action="store_true", help="撤销判为「放宽无效」的那次调整")
     ap.add_argument("--rebuild", action="store_true",
                     help="把本档最后一条调整重新落成生效值（not-in-effect 的修法，保留原时间线）")
+    ap.add_argument("--slots", action="store_true",
+                    help="多档全貌：逐档报调过几次/最近日期/是否生效（周报「阈值覆盖」行同源）")
     ap.add_argument("--note", default="", help="本次调整的人话说明")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -627,10 +704,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project},
                          ensure_ascii=False))
         return 2
+    if args.slots:
+        ov = slots_overview(project)
+        print(json.dumps(ov, ensure_ascii=False, indent=None if args.json else 2))
+        # 全貌是「看」，不是「判」：不在这里决定任何一档该不该回滚，所以只差状态损坏才退 3。
+        return 3 if ov["status"] == "state-corrupt" else 0
     if args.rebuild:
         rb = rebuild(project, args.risk, args.note)
         print(json.dumps(rb, ensure_ascii=False, indent=None if args.json else 2))
-        if rb["status"] in ("state-corrupt",):
+        if rb["status"] in ("state-corrupt", "state-churn"):
             return 3
         if rb["status"] in ("no-records", "record-unusable"):
             return 2
@@ -640,7 +722,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.rollback:
             rev["rollback"] = rollback(project, rev, args.note)
         print(json.dumps(rev, ensure_ascii=False, indent=None if args.json else 2))
-        if rev["status"] in ("rollback-needed", "escalate", "not-in-effect"):
+        if rev["status"] in ("rollback-needed", "escalate", "not-in-effect", "state-churn"):
             return 3
         if rev["status"] in ("insufficient-post", "metrics-corrupted"):
             return 2
