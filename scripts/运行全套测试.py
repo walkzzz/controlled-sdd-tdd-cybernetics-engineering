@@ -2353,6 +2353,61 @@ def test_tune_thresholds():
         expected='not-in-effect / persistedDays>=60（旧观测不算 churn）',
         actual='%s %s' % (o.get('status'), rv.get('persistedDays')))
 
+    # RVH-001..002：复核结论要留史（v1.45.0）。上周判「该回滚」、这周判「有效」，中间什么都没做——
+    # 报告上一切正常，没人会问「是什么让它变好的」。答案多半是「文件被人换回去了」：
+    # 颜色变了、证据没变。这不是修好，是假绿，而且是最贵的一种（它让人相信门禁在工作）。
+    def _rev(p, rows):
+        (p / '.csiv' / 'threshold-review.jsonl').write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding='utf-8', newline='\n')
+
+    CH_AT = "2026-11-01T00:00:00Z"
+    BAD_ROW = [{"at": "2026-11-20T00:00:00Z", "risk": "b2b", "status": "rollback-needed",
+                "reviews": [{"changedAt": CH_AT, "status": "rollback-needed", "source": None}]}]
+
+    # RVH-001：上次红、这次绿、日志里没有任何处置 -> 顶层 unexplainable-recovery（退 3），
+    # 并给这条结论打 verdictJump（人要知道「它是从哪儿变过来的」）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4, changed_at=CH_AT)
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        _rev(p, BAD_ROW)
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        jp = (o['reviews'][0] or {}).get('verdictJump') or {}
+    rec('RVH-001', '调参·结论留史',
+        '上次红、这次绿且无任何处置 -> unexplainable-recovery（退 3）+ verdictJump',
+        r['exit_code'] == 3 and o['status'] == 'unexplained-recovery'
+        and jp.get('from') == 'rollback-needed' and jp.get('to') == 'effective',
+        {'exit': r['exit_code'], 'status': o.get('status'), 'jump': jp},
+        expected='unexplained-recovery / exit 3 / rollback-needed->effective',
+        actual='%s exit=%s jump=%s' % (o.get('status'), r['exit_code'], jp))
+
+    # RVH-002：有据可查的变好不报。日志里存在更晚的 rollback/rebuild/apply = 有人处置过，
+    # 那条结论就是正常的「修好了」；见红就报会训练出「这个告警可以忽略」。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4, changed_at=CH_AT)
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        _rev(p, BAD_ROW)
+        with (p / '.csiv' / 'thresholds-log.jsonl').open('a', encoding='utf-8', newline='\n') as f:
+            f.write(json.dumps({"schema": 1, "status": "rebuild", "risk": "b2b",
+                                "before": {"c": 0.80}, "thresholds": {"c": 0.80},
+                                "changedAt": "2026-11-25T00:00:00Z", "basis": "重建夹具",
+                                "appliedBy": "scripts/调参.py"}, ensure_ascii=False) + "\n")
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+    rec('RVH-002', '调参·结论留史',
+        '中间有过 rebuild/rollback/apply 的「变好」不报：按正常 effective 退 0，不打 verdictJump',
+        r['exit_code'] == 0 and o['status'] == 'effective'
+        and 'verdictJump' not in (o['reviews'][0] or {})
+        and o.get('recovered') == [],
+        {'exit': r['exit_code'], 'status': o.get('status'), 'recovered': o.get('recovered')},
+        expected='effective / exit 0 / recovered=[]',
+        actual='%s exit=%s' % (o.get('status'), r['exit_code']))
+
     # WRT-001..002：被抢的时候不许写（v1.44.0）。回滚/落盘本身都是写：
     # 同时有别人在写，要么被覆盖（白做），要么覆盖别人（制造新的不一致）——人只看到「越修越乱」，然后不看这一行了。
     def _churn_ctx(p):
@@ -2742,6 +2797,31 @@ def test_patrol_tune_review():
         {'it1': it1, 'it2': it2, 'rec': rec1[:1], 'readonly_kept': before == after},
         expected='首周 not-in-effect + appended；次周 state-churn（drift）；纯读不写',
         actual='%s -> %s' % (it1, it2))
+    # TNR-010：巡检是外环心跳，结论史由它记（v1.45.0）。只在 --review 里记等于「没人跑复核就永远没有历史」，
+    # 而假绿恰恰发生在「这周没人复核」的时候；同一天跑两次巡检不许记成两条（否则翻转会被自己刷出来）。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, B4, A4, "2026-11-01T00:00:00Z",
+            [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+             ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b",
+                                             "thresholds": A4, "before": B4,
+                                             "changedAt": "2026-11-01T00:00:00Z"})
+        o1 = pt.inspect(p, 'b2b')
+        p1 = (p / '.csiv' / 'threshold-review.jsonl')
+        n1 = len(p1.read_text(encoding='utf-8').strip().splitlines()) if p1.exists() else 0
+        o2 = pt.inspect(p, 'b2b')
+        n2 = len(p1.read_text(encoding='utf-8').strip().splitlines()) if p1.exists() else 0
+        rows = [json.loads(x) for x in p1.read_text(encoding='utf-8').splitlines() if x.strip()]
+    rec('TNR-010', '巡检·结论留史',
+        '巡检每轮把复核结论落史，且同日同结论只留一条（连跑两轮仍是 1 行）',
+        n1 == 1 and n2 == 1 and rows[0].get('reviews')
+        and (o1.get('driftRecord') or o2.get('driftRecord')),
+        {'n1': n1, 'n2': n2, 'rows': len(rows)},
+        expected='1 -> 1 行（去重生效）',
+        actual='%s -> %s' % (n1, n2))
+
+
 def test_tune_suspects():
     """CHU-001..003：「先查谁在写」必须给嫌疑人（v1.43.0）。
 
@@ -3031,6 +3111,31 @@ def test_maturity_threshold_discipline():
          'blocked': a.get('upgradeBlocked')},
         expected='pending-action / churn=1（drift）/ blocked',
         actual='%s churn=%s' % (disc.get('status'), disc.get('churn')))
+    # TMD-009：结论「无处置地变好」要拦升档（v1.45.0）。这一条最容易漏：单看本周，一切绿。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, [{"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"}],
+            post=[("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b",
+                                             "thresholds": A4, "before": B4,
+                                             "changedAt": "2026-11-01T00:00:00Z"})
+        (p / '.csiv' / 'threshold-review.jsonl').write_text(json.dumps(
+            {"at": "2026-11-20T00:00:00Z", "risk": "b2b", "status": "rollback-needed",
+             "reviews": [{"changedAt": "2026-11-01T00:00:00Z",
+                          "status": "rollback-needed", "source": None}]},
+            ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-009', '成熟度·阈值纪律',
+        '结论无处置地变好同样计入 pending-action：升档被拦，且单列 unexplainedRecovery',
+        disc.get('status') == 'pending-action' and disc.get('unexplainedRecovery') == 1
+        and a.get('upgradeBlocked') is True,
+        {'status': disc.get('status'), 'rec': disc.get('unexplainedRecovery'),
+         'blocked': a.get('upgradeBlocked')},
+        expected='pending-action / unexplainedRecovery=1 / blocked',
+        actual='%s rec=%s' % (disc.get('status'), disc.get('unexplainedRecovery')))
 
 
 def test_tune_review_risk_scope():

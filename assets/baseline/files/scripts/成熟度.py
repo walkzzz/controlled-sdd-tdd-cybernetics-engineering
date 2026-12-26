@@ -233,6 +233,7 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
             ("superseded", "rolled-back", "unreviewed-chain", "re-materialized")]
     chain = [r for r in (rev.get("reviews") or []) if r.get("status") == "unreviewed-chain"]
     churn = [r for r in (rev.get("reviews") or []) if r.get("status") == "state-churn"]
+    recovered = [r for r in (rev.get("reviews") or []) if r.get("verdictJump")]
     if not real:
         return out
     without = [a for a in real if not str(a.get("basis") or "").strip()]
@@ -246,7 +247,7 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         status = "no-basis"
         note = ("%d 次调整没写依据：没有依据的调整两周后无法判断该保留还是回滚，"
                 "等于把阈值当心情" % len(without))
-    elif pending or inactive or churn:
+    elif pending or inactive or churn or recovered:
         status = "pending-action"
         bits = []
         if pending:
@@ -258,6 +259,10 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         if churn:
             bits.append("%d 次调整的状态被反复抹掉（%s）——有人在抢同一个文件"
                         % (len(churn), "、".join(str(r.get("changedAt")) for r in churn[:3])))
+        if recovered:
+            bits.append("%d 次复核结论在没有任何处置的情况下从坏变好（%s）——先查是谁改的，"
+                        "这条不算数"
+                        % (len(recovered), "、".join(str(r.get("changedAt")) for r in recovered[:3])))
         note = ("；".join(bits) + "：升档前必须先回滚/升级/重建，"
                 "否则「按逃逸率调阈值」这句话没有兑现")
     elif real and len(done) == len(real) and all(r.get("status") == "effective" for r in done):
@@ -282,7 +287,9 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
     return {"status": status, "adjusted": len(real), "reviewed": len(done),
             "unreviewed": len(waiting), "withoutBasis": len(without),
             "notInEffect": len(inactive), "unreviewedChain": len(chain), "churn": len(churn),
-            "pendingAction": [r.get("changedAt") for r in pending + inactive + churn], "note": note}
+            "unexplainedRecovery": len(recovered),
+            "pendingAction": [r.get("changedAt")
+                              for r in pending + inactive + churn + recovered], "note": note}
 
 
 def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

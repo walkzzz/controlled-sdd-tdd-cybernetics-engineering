@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.44.0
+  version: 1.45.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.44.0
+version: 1.45.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -408,6 +408,8 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations, inacti
 **被抢的时候不许写**。这条容易被当成「多此一举」：明明该回滚，为什么不让动手？因为**回滚本身是一次写**。文件同时有两方在写时，回滚要么被对方覆盖（白做），要么覆盖对方（制造新的不一致）——两种都会让下一次巡检判出更乱的 churn，而人看到的是「越修越乱」，然后彻底不再看这一行。所以 `--apply` 与 `rollback()` 在检测到本档 `state-churn` 时**拒绝（退 3）并附带嫌疑人**：先把写入者停掉，再动手。程序化调用（复盘/巡检拿着旧 review 直接调 `rollback`）同样挡——那正是「用一份过期判断去改一个正在被抢的文件」。
 
 **churn 要会过期**。台账里的旧取值永远躺在文件里，若永久累计，**修好之后这个项目也会一直 churn**——那等于把「已处置」的历史当成「还没完」的证据，和伪造历史一样坏，只是方向相反。判据只看近 `CHURN_WINDOW_DAYS=28` 天的观测；越过窗口的按 `not-in-effect` + `persistedDays` 处理（「一直没修」），而不是「反复被改」。
+
+**结论不许无处置地变好**。前面几条都在管「有人改文件」，这条管**没人改文件**：上周判 `rollback-needed`，这周判 `effective`，中间没有任何 `rollback`/`rebuild`/`apply` 记录。报告上一切正常，没人会问「是什么让它变好的」，而答案通常只有两种——① 有人手改了状态文件（那么下一次它就是新的 churn）；② 观测被换了（那么绿是假的）。所以复核结论必须**按周留史**（`.csiv/threshold-review.jsonl`，只存摘要、同日同结论去重、`REVIEW_KEEP=120`），由巡检每轮落账；同一 `changedAt` 上次坏（`rollback-needed`/`escalate`/`state-churn`/`not-in-effect`）、这次好（`effective`/`marginal`/`superseded`/`unreviewed-chain`）、且日志里没有更晚的处置时，判 `unexplainable-recovery`（`--review` 退 3）并给该结论打 `verdictJump={"from","to"}`，成熟度同步计入 `pending-action` 拦升档。**颜色只能由证据改变，不能由文件改变**；有据可查的变好（存在更晚的 `rollback`/`rebuild`/`appliedBy=scripts/调参.py`）一律放过——见红就报会训练出「这个告警可以忽略」。
 
 **多档全貌：被判的只有本档，但别档的状态必须先看见**。纪律是「换档位不许拿别档的调整判本档」，实现上很容易走成另一头——眼睛只盯本档，别档的调整烂在盘里没人管。`slots_overview()` 逐档给出 `{adjusted, lastChangedAt, hasSlot, inEffect, thresholds}`，周报固定一行：
 

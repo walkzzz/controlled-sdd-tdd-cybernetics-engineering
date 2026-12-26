@@ -465,6 +465,9 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                 if isinstance(ob, dict) and ob.get("changedAt"):
                     drift_rec.append(dict(tune_mod.record_drift(project, ob),
                                           changedAt=ob.get("changedAt")))
+            # 结论本身也要留史：不然「上周红、这周绿」在报告里看不见，
+            # 而那里正是假绿最容易发生的位置（没处置，颜色自己变了）。
+            drift_rec.append(dict(tune_mod.record_review(project, tune), kind="review"))
         except Exception as exc:                 # noqa: BLE001 - 记账失败不能带崩巡检
             drift_rec.append({"status": "error", "reason": str(exc)})
     for rk, sv in (slots_ov.get("slots") or {}).items():
@@ -523,6 +526,14 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                        % (rv.get("changedAt"), "、".join(how),
                                           "、".join(sn.get("diffDims") or []) or "—", que),
                              "basis": "控制律③：同一处分歧复发=根因没除，不是检查不够"})
+        elif rv.get("verdictJump"):
+            jp = rv["verdictJump"]
+            findings.append({"item": "复核结论无处置地变好",
+                             "detail": "%s 上次判 %s、这次判 %s，其间没有任何 rollback/rebuild/apply 记录："
+                                       "这不是修好了，是没有证据证明是谁让它变绿的——要么有人手改了状态文件，"
+                                       "要么观测被换了（绿是假的）。先查是谁改的，再谈这条调整算不算数"
+                                       % (rv.get("changedAt"), jp.get("from"), jp.get("to")),
+                             "basis": "公理 2/3：颜色只能由证据改变，不能由文件改变"})
         elif rv.get("status") == "unreviewed-chain":
             findings.append({"item": "调整链未验证",
                              "detail": "%s 那次调整距下一次只隔 %s 天、其间 %d 周观测就被取代："

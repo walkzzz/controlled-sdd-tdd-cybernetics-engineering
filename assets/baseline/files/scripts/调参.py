@@ -65,6 +65,8 @@ POST_MIN_WEEKS = 2      # 至少两周调整后观测才配下结论
 HIGHER_BETTER = {"c"}   # 变更覆盖率越高越好；e / tfb / f 越低越好
 DRIFT_LOG = "threshold-drift.jsonl"  # 漂移观测台账：记「被观测到的样子」，与记「人做的决定」的日志分开
 DRIFT_KEEP = 200        # 台账只留近期证据；审计底稿是 thresholds-log.jsonl，不是它
+REVIEW_LOG = "threshold-review.jsonl"  # 复核结论史：判「结论有没有在无处置的情况下变好」（假绿探测）
+REVIEW_KEEP = 120       # 结论史按周追加，留两年足够判断翻转；不是数据湖
 CHURN_WINDOW_DAYS = 28  # 判「有人在抢」只看近 28 天的观测：更早的当成已处置的历史，否则修好也永不消停
 
 
@@ -641,10 +643,13 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
     churn = [r for r in reviews if r["status"] == "state-churn"]
     chain = [r for r in reviews if r["status"] == "unreviewed-chain"]
     short = [r for r in reviews if r["status"] == "insufficient-post"]
+    recovered = _recovery_check(project, reviews, log)
     if need:
         status = "rollback-needed" if any(r["status"] == "rollback-needed" for r in need) else "escalate"
     elif churn:
         status = "state-churn"
+    elif recovered:
+        status = "unexplained-recovery"
     elif inactive:
         status = "not-in-effect"
     elif short:
@@ -661,12 +666,100 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
         status = "effective"
     else:
         status = "not-due"
-    return {"status": status, "reviews": reviews,
+    return {"status": status, "at": _now_iso(), "risk": risk, "reviews": reviews,
             "rollbackCandidates": [r["changedAt"] for r in reviews if r["status"] == "rollback-needed"],
             "escalations": [r["changedAt"] for r in reviews if r["status"] == "escalate"],
             "inactive": [r["changedAt"] for r in inactive],
             "churns": [r["changedAt"] for r in churn],
+            "recovered": recovered,
             "unreviewedChain": [r["changedAt"] for r in chain]}
+
+
+def review_history(project: Path) -> List[Dict[str, Any]]:
+    """读复核结论史 `.csiv/threshold-review.jsonl`：每周的结论本身也是证据。
+
+    不复盘结论史，就只能看见「这一周的样子」：上周判 `rollback-needed`、这周判 `effective`，
+    报告上一切正常，没人会问「中间做了什么让它变好的」。而答案很可能是「什么都没做，
+    只是文件被人换回去了」——那是假绿，最贵的一种绿。
+    """
+    p = project / ".csiv" / REVIEW_LOG
+    out: List[Dict[str, Any]] = []
+    if p.exists():
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:                        # noqa: BLE001 - 坏行只丢该行
+                continue
+            if isinstance(d, dict) and isinstance(d.get("reviews"), list):
+                out.append(d)
+    return out
+
+
+def record_review(project: Path, rev: Dict[str, Any]) -> Dict[str, Any]:
+    """把本次复核的结论摘要落史（同一天同一结论只留一条）。
+
+    只存摘要（`changedAt` + `status` + `source`），不存整份 dims：结论史是用来判「翻转」的，
+    不是又一个数据湖。真正的证据仍在 metrics 与 thresholds-log 里，需要时按 `changedAt` 回查。
+    """
+    rows = review_history(project)
+    at = str(rev.get("at") or _now_iso())
+    entry = {"at": at, "risk": rev.get("risk"), "status": rev.get("status"),
+             "reviews": [{"changedAt": r.get("changedAt"), "status": r.get("status"),
+                          "source": r.get("source")}
+                         for r in (rev.get("reviews") or [])
+                         if r.get("changedAt") is not None]}
+    key = (at[:10], entry["risk"], entry["status"],
+           tuple((x["changedAt"], x["status"]) for x in entry["reviews"]))
+    for i, r in enumerate(rows):
+        if (str(r.get("at") or "")[:10], r.get("risk"), r.get("status"),
+                tuple((x.get("changedAt"), x.get("status"))
+                      for x in (r.get("reviews") or []))) == key:
+            rows[i] = entry
+            break
+    else:
+        rows.append(entry)
+    rows = rows[-REVIEW_KEEP:]
+    path = project / ".csiv" / REVIEW_LOG
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+                   encoding="utf-8", newline="\n")
+    tmp.replace(path)
+    return {"status": "recorded", "path": str(path), "rows": len(rows)}
+
+
+def _recovery_check(project: Path, reviews: List[Dict[str, Any]],
+                    log: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """结论「无处置地变好」的探测：上周红、这周绿，中间没有任何 rollback/rebuild/apply。
+
+    这不是「修好了」，而是「没有证据证明是谁让它变绿的」。两种可能都必须报：
+    ① 有人手改了状态文件（那么下一次它就是新的 churn）；② 观测被换了（那么绿是假的）。
+    有处置记录（回滚/重建/重新落盘）就放过——那是有据可查的变好。
+    """
+    hist = review_history(project)
+    last: Dict[str, str] = {}
+    for row in hist:                                  # 结论史按时间追加，后者覆盖前者
+        for r in row.get("reviews") or []:
+            if r.get("changedAt") is not None and r.get("status"):
+                last[str(r.get("changedAt"))] = str(r.get("status"))
+    if not last:
+        return []
+    fixed_at = sorted(str(a.get("changedAt")) for a in log
+                      if a.get("status") in ("rollback", "rebuild")
+                      or a.get("appliedBy") == "scripts/调参.py")
+    bad = {"rollback-needed", "escalate", "state-churn", "not-in-effect"}
+    good = {"effective", "marginal", "superseded", "unreviewed-chain"}
+    out: List[Dict[str, Any]] = []
+    for r in reviews:
+        at = str(r.get("changedAt"))
+        prev, cur = last.get(at), str(r.get("status"))
+        if prev in bad and cur in good and not any(f > at for f in fixed_at):
+            r["verdictJump"] = {"from": prev, "to": cur}
+            out.append({"changedAt": at, "from": prev, "to": cur})
+    return out
 
 
 def _churn_gate(project: Path, risk: str) -> Optional[Dict[str, Any]]:
@@ -922,7 +1015,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.rollback:
             rev["rollback"] = rollback(project, rev, args.note)
         print(json.dumps(rev, ensure_ascii=False, indent=None if args.json else 2))
-        if rev["status"] in ("rollback-needed", "escalate", "not-in-effect", "state-churn"):
+        if rev["status"] in ("rollback-needed", "escalate", "not-in-effect", "state-churn",
+                             "unexplained-recovery"):
             return 3
         if rev["status"] in ("insufficient-post", "metrics-corrupted"):
             return 2
