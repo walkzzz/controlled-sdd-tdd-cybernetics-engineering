@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.33.0
+  version: 1.34.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.33.0
+version: 1.34.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -311,6 +311,15 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 **三个骨架项**：`p`、`cΔ`、`e` 任一缺失（且无 `carriedFrom`）时 `H=null` 并退出 3，**不许拿其余项重新归一化**——三项合计权重 0.65，摊掉权重等于让「没测」比「测了不好」得分更高。想快速看数就先补这三项，`d/τ/tfb/f` 缺项可以按历史沿用并标 `carried`。
 
 **阈值起点（理论附录 B.1，`度量.py --risk` 对应）**：内部工具 cΔ ≥ 60% / e ≤ 15% / tfb ≤ 15 min / f ≤ 5%；B2B SaaS ≥ 80% / ≤ 8% / ≤ 10 min / ≤ 2%；金融基础设施 ≥ 90% / ≤ 3% / ≤ 5 min / ≤ 1%。阈值是起点不是终点：连续两周 H 上升才允许小幅放宽，跌破预警线立即收紧，每次调整留档。
+
+**阈值调整的落地（`调参.py`，控制律③）**：上面这段纪律原来只有散文，没有任何代码执行它——`度量.py` 永远按档位起点判，文档说「调过」而红绿不变。现在四件事都由脚本管：
+
+1. **方向**：跌破预警线 → `tighten`（cΔ +5pp、e −2pp、tfb −5min、f −0.5pp，`urgency=high`）；连续 ≥2 周 H 上升且本周健康 → `relax`（反向小幅，且 cΔ 不低于该档起点 90%）；其余 `hold`——**H 在观察区不是放宽的理由**。
+2. **资格**：不足 3 周历史 → `insufficient-data` 退 2；距上次调整 <14 天 → `cooldown`，`--apply` 退 3 不写盘（每周都调等于没阈值）。
+3. **生效**：`--apply` 写 `.csiv/thresholds.json`（`before`/`after`/`changedAt`/`basis`），`度量.py` 的 `load_threshold_overrides` 下次就按新阈值判；换 `--risk` 档位时旧覆盖**不沿用**（金融档的阈值套到内部工具上是两回事）。
+4. **留档**：调整同时追加到最新一条历史的 `interventions`——没它，两周后没人知道「为什么这个阈值和理论起点不一样」。
+
+核查一眼：`python3 scripts/调参.py <项目根> --risk b2b --json` 应给出 `status`（relax/tighten/hold）、`before`/`after`、`basis`；`度量.py` 输出里的 `thresholdSource.status=applied` 表示覆盖已生效。
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 

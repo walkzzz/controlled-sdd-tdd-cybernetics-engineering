@@ -59,6 +59,7 @@ python scripts/度量.py <项目根> --verify-history    # L2 证据完整性：
 python scripts/度量门.py <项目根> --repair-state    # state.json 损坏时从 .bak 恢复（无备份则拒跑，不猜档位）
 python scripts/度量门.py <项目根> --review tp|fp --note "为什么"  # 给最近一次拦截做人工复核（喂命中率；同一条不许复核两次）
 python scripts/度量门.py <项目根> --effect          # 门禁有效性：命中率 ≥50% 且误报 ≤20% 才判可升档；样本<5 只报计数
+python scripts/调参.py <项目根> --risk b2b         # 控制律③：连续两周上升才放宽、跌破预警立即收紧、14 天冷却；--apply 落盘并让度量.py 生效
 python scripts/混沌.py                       # 定律 6 主动抽样：临时副本里注入坏状态，判「不静默/不假绿/可恢复」；--only CHA-003 单跑
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
 python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 落 L1/L2/L3 + .csiv/layers.json 骨架（空槽位为 null）

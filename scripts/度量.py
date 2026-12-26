@@ -145,9 +145,52 @@ def compute(raw: Dict[str, Any], carried: Optional[Dict[str, Any]] = None) -> Di
             "weightsUsed": {k: round(W[k] / total_w, 4) for k in W if values[k] is not None}}
 
 
+_THRESHOLD_OVERRIDE: Dict[str, float] = {}
+
+
+def active_thresholds(risk: str) -> Dict[str, float]:
+    """当前生效阈值 = 理论起点（附录 B.1）+ 本项目已落盘的调整（`.csiv/thresholds.json`）。
+
+    为什么要有覆盖：理论说「阈值是起点不是终点」，但如果调整只写在文档里，脚本仍按
+    起点判，那「调过阈值」就是一句空话——红还是那样红，绿还是那样绿。覆盖表让调整真的生效，
+    同时保留 `THRESHOLDS` 作为档位起点（换档位时旧覆盖不沿用，见 load_threshold_overrides）。
+    """
+    base = dict(THRESHOLDS[risk])
+    base.update({k: float(v) for k, v in _THRESHOLD_OVERRIDE.items() if k in base})
+    return base
+
+
+def load_threshold_overrides(project: Path, risk: str) -> Dict[str, Any]:
+    """读 `.csiv/thresholds.json` 并把覆盖项灌进模块级 `_THRESHOLD_OVERRIDE`。
+
+    换档位（`--risk` 变了）时**不沿用**旧覆盖：金融档的阈值套到内部工具上是两回事，
+    沿用的后果是「看着更严」而实际放行了本该拦的改动。缺文件/坏文件都不算错（还没调过）。
+    """
+    global _THRESHOLD_OVERRIDE
+    _THRESHOLD_OVERRIDE = {}
+    p = project / ".csiv" / "thresholds.json"
+    if not p.exists():
+        return {"status": "absent"}
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"status": "corrupt", "reason": str(exc),
+                "note": "thresholds.json 不可解析：按理论起点判，先修好它"}
+    if not isinstance(d, dict):
+        return {"status": "corrupt", "reason": "顶层不是对象"}
+    if str(d.get("risk") or "") and str(d.get("risk")) != risk:
+        return {"status": "risk-mismatch", "fileRisk": d.get("risk"), "risk": risk,
+                "note": "覆盖表属于另一个风险档：不沿用，按本档起点判"}
+    vals = d.get("thresholds") if isinstance(d.get("thresholds"), dict) else {}
+    _THRESHOLD_OVERRIDE = {k: float(v) for k, v in vals.items()
+                           if k in THRESHOLDS[risk] and isinstance(v, (int, float))}
+    return {"status": "applied", "risk": risk, "thresholds": dict(_THRESHOLD_OVERRIDE),
+            "changedAt": d.get("changedAt"), "basis": d.get("basis")}
+
+
 def control_actions(m: Dict[str, Any], risk: str) -> List[Dict[str, str]]:
     """第 7.1 节控制律：只看观测到的偏差，给出带依据的动作。"""
-    th = THRESHOLDS[risk]
+    th = active_thresholds(risk)
     v, acts = m["values"], []
     e, c, tfb, f = v.get("e"), v.get("c"), v.get("tfb"), v.get("f")
 
@@ -178,7 +221,7 @@ def control_actions(m: Dict[str, Any], risk: str) -> List[Dict[str, str]]:
 
 def goodhart_check(m: Dict[str, Any], risk: str) -> Dict[str, Any]:
     """覆盖率与通过率都很漂亮、逃逸率却偏高 → 疑似「只执行不断言」的僵尸用例。"""
-    th = THRESHOLDS[risk]
+    th = active_thresholds(risk)
     p, c, e = m["values"].get("p"), m["values"].get("c"), m["values"].get("e")
     suspect = (p is not None and p >= 0.95 and c is not None and c >= th["c"]
                and e is not None and e > th["e"])
@@ -749,7 +792,7 @@ def derive_feedback_latency(project: Path, path: Optional[str] = None) -> Dict[s
 
 
 def threshold_gaps(m: Dict[str, Any], risk: str) -> List[Dict[str, Any]]:
-    th = THRESHOLDS[risk]
+    th = active_thresholds(risk)
     out = []
     for k, sign in (("c", ">="), ("e", "<="), ("tfb", "<="), ("f", "<=")):
         v = m["values"].get(k)
@@ -994,7 +1037,7 @@ def week_report(project: Path, risk: str) -> str:
         return "# 度量周报\n\n没有 .csiv/metrics.json 历史，先用 `--input` + `--write` 采一次数。\n"
     cur = hist[-1]
     prev = hist[-2] if len(hist) > 1 else None
-    th = THRESHOLDS[risk]
+    th = active_thresholds(risk)
 
     def fmt(v, nd=3):
         return "—" if v is None else (("%." + str(nd) + "f") % v)
@@ -1111,6 +1154,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         doc = load_history(project)
     except MetricsCorrupted as exc:
         return _corrupt(exc)
+    # 阈值覆盖：调参.py --apply 落盘的 `.csiv/thresholds.json` 在这里生效，
+    # 否则「调过阈值」只是文档里的一句话（控制律②/①判的还是起点值）。
+    th_override = load_threshold_overrides(project, args.risk)
     last = None
     for entry in reversed(doc.get("history") or []):
         if entry.get("H") is not None:
@@ -1143,7 +1189,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             raw = dict(raw, tfb=feedback["tfb"])
     m = compute(raw, last)
     result: Dict[str, Any] = {"status": m["status"], "risk": args.risk,
-                              "thresholds": THRESHOLDS[args.risk], "measured_at": utcnow(),
+                              "thresholds": active_thresholds(args.risk),
+                              "thresholdSource": th_override, "measured_at": utcnow(),
                               "week": args.week, "H": m["H"], "band": m.get("band"),
                               "values": m["values"], "missing": m["missing"],
                               "carried": m["carried"],

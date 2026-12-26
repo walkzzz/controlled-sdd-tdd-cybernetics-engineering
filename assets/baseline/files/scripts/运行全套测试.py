@@ -1875,6 +1875,116 @@ def test_history_verify():
             actual='%s exit=%s' % (vh7['status'], rc7['exit_code']))
 
 
+def test_tune_thresholds():
+    """ADJ-001..005：阈值只能按控制律动，且动了要真的生效。
+
+    理论写「连续两周 H 上升才允许小幅放宽、跌破预警线立即收紧、每次调整留档」（附录 B.1），
+    但之前没有任何代码在执行：`度量.py` 永远按档位起点判，文档说「调过」而红绿不变；
+    也没有东西拦住「这周觉得紧了就松 10 个点」。这五条钉住方向、幅度、冷却与生效。
+    """
+    tune = SKILL / 'scripts' / '调参.py'
+    me = _load_script('度量.py')
+
+    def _hist(proj, rows):
+        _wj(proj / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": at, "week": wk, "H": h, "band": ("healthy" if h >= 0.18 else
+                                                   ("watch" if h >= 0.10 else "alert"))}
+            for at, wk, h in rows]})
+
+    # ADJ-001：连续两周上升 + 本周健康 → 小幅放宽，且 cΔ 只降 5pp、不低于档位 90%
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _hist(p, [("2026-12-03T00:00:00Z", "2026-W49", 0.12),
+                  ("2026-12-10T00:00:00Z", "2026-W50", 0.20),
+                  ("2026-12-17T00:00:00Z", "2026-W51", 0.24)])
+        r = run(f'{PY} {q(tune)} {q(p)} --risk b2b --json')
+        o = json.loads(r['stdout'])
+        r2 = run(f'{PY} {q(tune)} {q(p)} --risk b2b --apply --json')
+        o2 = json.loads(r2['stdout'])
+        tf = json.loads((p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8'))
+    rec('ADJ-001', '调参', '连续两周上升且本周健康才放宽，cΔ 只降 5pp 并落盘',
+        r['exit_code'] == 0 and o['status'] == 'relax' and o['streakUp'] == 2
+        and o['before']['c'] == 0.8 and o['after']['c'] == 0.75
+        and r2['exit_code'] == 0 and o2['apply']['status'] == 'applied'
+        and tf['thresholds']['c'] == 0.75 and tf['risk'] == 'b2b',
+        {'status': o.get('status'), 'before': o.get('before'), 'after': o.get('after'),
+         'apply': o2.get('apply', {}).get('status')},
+        expected='relax / c 0.80→0.75 / applied',
+        actual='%s %s' % (o.get('status'), o2.get('apply', {}).get('status')))
+
+    # ADJ-002：跌破预警线 → 立即收紧（e/tfb 阈值变严），urgency=high
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _hist(p, [("2026-12-03T00:00:00Z", "2026-W49", 0.30),
+                  ("2026-12-10T00:00:00Z", "2026-W50", 0.09),
+                  ("2026-12-17T00:00:00Z", "2026-W51", 0.05)])
+        r = run(f'{PY} {q(tune)} {q(p)} --risk b2b --json')
+        o = json.loads(r['stdout'])
+    rec('ADJ-002', '调参', '跌破预警线立即收紧：cΔ 变严、e/tfb 阈值下调，urgency=high',
+        r['exit_code'] == 0 and o['status'] == 'tighten' and o['urgency'] == 'high'
+        and o['after']['c'] > o['before']['c'] and o['after']['e'] < o['before']['e'],
+        {'status': o.get('status'), 'before': o.get('before'), 'after': o.get('after'),
+         'urgency': o.get('urgency')},
+        expected='tighten / c 变严 / e 变严 / high',
+        actual='%s %s' % (o.get('status'), o.get('urgency')))
+
+    # ADJ-003：落盘后必须**真的生效**：度量.py 按 0.75 判 cΔ=0.77 为达标（起点 0.80 会越界）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _hist(p, [("2026-12-03T00:00:00Z", "2026-W49", 0.12),
+                  ("2026-12-10T00:00:00Z", "2026-W50", 0.20),
+                  ("2026-12-17T00:00:00Z", "2026-W51", 0.24)])
+        run(f'{PY} {q(tune)} {q(p)} --risk b2b --apply --json')
+        obs = p / 'obs.json'
+        obs.write_text(json.dumps({"p": 0.97, "c": 0.77, "d": 0.03, "e": 0.05,
+                                   "tau": 6.0, "tfb": 8.0, "f": 0.01}), encoding='utf-8')
+        r = run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(p)} --input {q(obs)} --risk b2b')
+        o = json.loads(r['stdout'])
+        gaps = {g['metric']: g for g in (o.get('thresholdGaps') or [])}
+        cgap = next((v for k, v in gaps.items() if 'cΔ' in k), {})
+    rec('ADJ-003', '调参', '阈值落盘后度量.py 真的按新阈值判（cΔ 0.77 对 0.75 达标）',
+        o['thresholds']['c'] == 0.75 and (o.get('thresholdSource') or {}).get('status') == 'applied'
+        and cgap.get('threshold') == 0.75 and cgap.get('ok') is True,
+        {'thresholds': o.get('thresholds'), 'source': o.get('thresholdSource', {}).get('status'),
+         'cgap': cgap},
+        expected='thresholds.c=0.75 / applied / cΔ ok',
+        actual=str(o.get('thresholds')))
+
+    # ADJ-004：14 天冷却期内再 apply 必须拒绝（每周都调等于没阈值）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _hist(p, [("2026-12-03T00:00:00Z", "2026-W49", 0.12),
+                  ("2026-12-10T00:00:00Z", "2026-W50", 0.20),
+                  ("2026-12-17T00:00:00Z", "2026-W51", 0.24)])
+        run(f'{PY} {q(tune)} {q(p)} --risk b2b --apply --json')
+        before = (p / '.csiv' / 'thresholds.json').read_bytes()
+        r = run(f'{PY} {q(tune)} {q(p)} --risk b2b --apply --json')
+        o = json.loads(r['stdout'])
+        unchanged = (p / '.csiv' / 'thresholds.json').read_bytes() == before
+    rec('ADJ-004', '调参', '冷却期内拒绝再次落盘（cooldown，退 3，文件不变）',
+        r['exit_code'] == 3 and o['apply']['status'] == 'cooldown'
+        and o['cooldown']['active'] is True and unchanged,
+        {'exit': r['exit_code'], 'apply': o.get('apply', {}).get('status'),
+         'cooldown': o.get('cooldown')},
+        expected='cooldown / exit 3 / 字节不变',
+        actual='%s exit=%s' % (o.get('apply', {}).get('status'), r['exit_code']))
+
+    # ADJ-005：只有两周历史 → 不许调（连续两周上升需要第三周做参照）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _hist(p, [("2026-12-10T00:00:00Z", "2026-W50", 0.20),
+                  ("2026-12-17T00:00:00Z", "2026-W51", 0.24)])
+        r = run(f'{PY} {q(tune)} {q(p)} --risk b2b --json')
+        o = json.loads(r['stdout'])
+    rec('ADJ-005', '调参', '不足 3 周历史判 insufficient-data 退 2，不凭两条就动阈值',
+        r['exit_code'] == 2 and o['status'] == 'insufficient-data'
+        and not (p / '.csiv' / 'thresholds.json').exists(),
+        {'exit': r['exit_code'], 'status': o.get('status'),
+         'weeks': o.get('weeks')},
+        expected='insufficient-data / exit 2 / 不落盘',
+        actual='%s exit=%s' % (o.get('status'), r['exit_code']))
+
+
 def test_maturity_gate_fit():
     """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。
 
@@ -3025,7 +3135,7 @@ def test_theory_coverage():
         {'total': out.get('total'), 'covered': out.get('covered'),
          'uncovered': out.get('uncovered'),
          'results': '%s/%s' % (out.get('resultsPassed'), out.get('resultsTotal'))},
-        expected='48/48 覆盖、无悬空',
+        expected='49/49 覆盖、无悬空',
         actual=str(out.get('covered')) + '/' + str(out.get('total')))
     shutil.rmtree(d0, ignore_errors=True)
 
@@ -3981,6 +4091,7 @@ def main():
     test_metrics_gate()
     test_gate_state()
     test_gate_effect()
+    test_tune_thresholds()
     test_structure_and_wiring()
     test_patrol()
     test_loop_dynamics()
