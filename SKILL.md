@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.36.0
+  version: 1.37.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.36.0
+version: 1.37.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -339,6 +339,17 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 - 从没调过 → `no-adjustments`，周报写明「按档位起点判」，不虚报偏差、也不崩。
 
 JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations}`。
+
+**阈值纪律是升档证据，不是加分项（`成熟度.py`）**：M4 的原话是「按逃逸率调阈值」，但早期实现只数了「history 里有没有 interventions」——于是「每次调整写依据、两周后复核、放宽无效回滚」和「觉得紧了就松 5 个点」拿到同一个 M4。后者是给自家红灯打麻药，不该算进化环在工作。`assess()` 现在附带 `thresholdDiscipline{status, adjusted, reviewed, unreviewed, withoutBasis, pendingAction}`：
+
+| 状态 | 含义 | 后果 |
+|---|---|---|
+| `absent` | 没调过阈值 | 不是错，也不构成升档证据 |
+| `ok` | 有依据、已复核且有效 | 可作为 M4/M5 证据 |
+| `unreviewed` | 还没到评价时间 | 升档证据不足（不判错），`nextStep` 提示先补 `--review` |
+| `pending-action` | 已知无效的调整没纠正 | `upgradeBlocked=true`，`nextStep` 先处理纪律 |
+| `no-basis` | 调整没写依据 | `upgradeBlocked=true`，违反「每次调整留档」 |
+| `unknown` | 复核本身不可用 | 不冒充证据 |
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 

@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import re
 import sys
@@ -190,6 +191,65 @@ def projected_fit(level: str, mode: str) -> str:
     return FIT[level][{"none": "低", "alarm": "中", "block": "高"}[mode]]
 
 
+def threshold_discipline(project: Path) -> Dict[str, Any]:
+    """阈值纪律：调整有没有依据、有没有被复核——这是 M4/M5 升档的**前提证据**，不是加分项。
+
+    为什么要接进定级：M4 的判据原话是「按逃逸率调阈值」，但它只数了「有没有干预记录」。
+    于是两份完全不同的项目会拿到同一个 M4：一份每次调整都写了依据、两周后复核过、
+    放宽无效的回滚了；另一份「觉得太紧就松 5 个点」，没有依据、没人复核，放宽无效也没人管。
+    前者是进化环在工作，后者是用调阈值给自己的红灯打麻药——两者不该同级。
+
+    结论克制，只分五态：`absent`（没调过，不是错）/ `ok`（都复核且有效）/ `unreviewed`（还没到
+    评价时间，升档证据不足但不判错）/ `pending-action`（已知无效未纠正，硬伤）/ `no-basis`
+    （调整没写依据，违反「每次调整留档」）。
+    """
+    out: Dict[str, Any] = {"status": "absent", "adjusted": 0, "reviewed": 0,
+                           "unreviewed": 0, "withoutBasis": 0, "pendingAction": [],
+                           "note": "从未调整过阈值：按档位起点判，不构成升档证据也不构成问题"}
+    try:
+        tune_mod = importlib.util.spec_from_file_location(
+            "csiv_调参_disc", Path(__file__).resolve().parent / "调参.py")
+        tune = importlib.util.module_from_spec(tune_mod)
+        tune_mod.loader.exec_module(tune)          # type: ignore[union-attr]
+        log = tune._read_log(project)              # noqa: SLF001 - 同仓脚本共享同一份日志解析
+        rev = tune.review_adjustments(project)
+    except Exception as exc:                       # noqa: BLE001 - 定级不能因为复核失败而崩
+        return dict(out, status="unknown", note="复核不可用：%s" % exc)
+
+    real = [a for a in log if not a.get("_corrupt") and a.get("status") != "rollback"]
+    if not real:
+        return out
+    without = [a for a in real if not str(a.get("basis") or "").strip()]
+    reviews = [r for r in (rev.get("reviews") or [])]
+    pending = [r for r in reviews if r.get("status") in ("rollback-needed", "escalate")]
+    done = [r for r in reviews if r.get("status") in ("effective", "marginal")]
+    waiting = [r for r in reviews if r.get("status") in ("not-due", "insufficient-post")]
+
+    if without:
+        status = "no-basis"
+        note = ("%d 次调整没写依据：没有依据的调整两周后无法判断该保留还是回滚，"
+                "等于把阈值当心情" % len(without))
+    elif pending:
+        status = "pending-action"
+        note = ("%d 次已知无效的调整未纠正（%s）：升档前必须先回滚/升级，"
+                "否则「按逃逸率调阈值」这句话没有兑现"
+                % (len(pending), "、".join(str(r.get("changedAt")) for r in pending[:3])))
+    elif real and len(done) == len(real) and all(r.get("status") == "effective" for r in done):
+        status = "ok"
+        note = "%d 次调整全部有依据、已复核且有效" % len(real)
+    elif waiting or done:
+        status = "unreviewed"
+        note = ("%d 次调整里有 %d 次已复核、%d 次还没到评价时间：升档证据不足（不是错，是还没到）"
+                % (len(real), len(done), len(waiting)))
+    else:
+        status = "unreviewed"
+        note = "%d 次调整尚未复核" % len(real)
+
+    return {"status": status, "adjusted": len(real), "reviewed": len(done),
+            "unreviewed": len(waiting), "withoutBasis": len(without),
+            "pendingAction": [r.get("changedAt") for r in pending], "note": note}
+
+
 def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     layers = {"L1": probe_l1(project), "L2": probe_l2(project),
               "L3": probe_l3(project), "L4": probe_l4(project)}
@@ -205,16 +265,26 @@ def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str,
     fit = projected_fit(level, strength)
     gaps = [{"layer": k, "note": v["note"]} for k, v in layers.items()
             if not v["present"] and v.get("note")]
+    disc = threshold_discipline(project)
+    # M4 的「按逃逸率调阈值」不是「调过阈值」，而是「调得有理、调完有评」。
+    # 已知无效未纠正、或调整根本没写依据时，升档证据不成立——这不是扣分，是指标没兑现。
+    blocked = disc["status"] in ("pending-action", "no-basis")
+    next_step = {
+        "M1": "先建 L1：写一页准出判据（数字阈值），其它都别急",
+        "M2": "建 L2：跑 度量.py --write，让 H 可见",
+        "M3": "接通 L4：缺陷强制 RCA，结论必须落到用例/规则/阈值",
+        "M4": "上自适应：按逃逸率调阈值，Flaky 隔离区常态化",
+        "M5": "保持：故障注入常态化，别让阈值僵化",
+    }[level]
+    if blocked:
+        next_step = ("先处理阈值纪律（%s）：%s；再谈" % (disc["status"], disc["note"])) + next_step
+    elif level in ("M4", "M5") and disc["status"] == "unreviewed":
+        next_step = "把已做的阈值调整复核掉（调参.py --review）：升档证据里缺这一块。后接：" + next_step
     return {"project": str(project), "level": level, "level_name": LEVEL_NAME[level],
             "layers": layers, "gate_strength": strength, "gate_strength_name": GATE_NAME[strength],
             "gate_fit": fit, "gaps": gaps, "adaptiveEvidence": adaptive,
-            "nextStep": {
-                "M1": "先建 L1：写一页准出判据（数字阈值），其它都别急",
-                "M2": "建 L2：跑 度量.py --write，让 H 可见",
-                "M3": "接通 L4：缺陷强制 RCA，结论必须落到用例/规则/阈值",
-                "M4": "上自适应：按逃逸率调阈值，Flaky 隔离区常态化",
-                "M5": "保持：故障注入常态化，别让阈值僵化",
-            }[level]}
+            "thresholdDiscipline": disc, "upgradeBlocked": blocked,
+            "nextStep": next_step}
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -30,7 +30,7 @@ def utc() -> str:
 
 def main() -> int:
     if len(sys.argv) < 5:
-        print("用法: 记录问题.py <项目根> <severity> <stage> <summary> [target] [detail]",
+        print("用法: 记录问题.py <项目根> <severity> <stage> <summary> [target] [detail文件路径]",
               file=sys.stderr)
         return 2
     proj = Path(sys.argv[1]).resolve()
@@ -38,9 +38,22 @@ def main() -> int:
     csiv.mkdir(parents=True, exist_ok=True)
     sev, stage, summary = sys.argv[2], sys.argv[3], sys.argv[4]
     target = sys.argv[5] if len(sys.argv) > 5 else "skill"
+    # 第 6 参是 **detail 文件的路径**，不是一段文字。旧版 `if ... and Path(...).exists()` 在
+    # 路径写错时把 detail 静默降级成空串：证据没了，台账里只剩一句摘要，而且没有任何提示。
+    # 「静默降级」在这一层的代价特别高——detail 是事后唯一能复盘现场的东西，丢了不报就等于
+    # 让人以为记过了。所以这里改成显式失败：路径不存在、或文件是空的，一律不写条目、退 2。
     detail = ""
-    if len(sys.argv) > 6 and Path(sys.argv[6]).exists():
-        detail = Path(sys.argv[6]).read_text(encoding="utf-8", errors="replace")[-2000:]
+    if len(sys.argv) > 6:
+        src = Path(sys.argv[6]).expanduser()
+        if not src.exists():
+            print("ERROR 第 6 参是 detail 文件的路径，但 %r 不存在；"
+                  "宁可不记，也不记一条没有证据的条目" % str(src), file=sys.stderr)
+            return 2
+        detail = src.read_text(encoding="utf-8", errors="replace")[-2000:]
+        if not detail.strip():
+            print("ERROR detail 文件 %r 是空的：空证据与没证据一样，条目不会写入" % str(src),
+                  file=sys.stderr)
+            return 2
     raw_phase = (os.environ.get("CSIV_FOUND_AT") or "").strip().lower()
     if raw_phase and raw_phase not in FOUND_PHASES:
         print("ERROR CSIV_FOUND_AT 只能是 pre-release 或 post-release（收到 %r）；"

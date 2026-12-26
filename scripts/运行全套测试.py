@@ -2175,6 +2175,90 @@ def test_patrol_tune_review():
         expected='escalate / 文案含「回滚等于盖问题」', actual=str(tr.get('status')))
 
 
+def test_maturity_threshold_discipline():
+    """TMD-001..004：M4「按逃逸率调阈值」要证据，不是「调过阈值」。
+
+    原判据只数了「history 里有 interventions」，于是两种项目同级：一种每次调整写了依据、
+    两周后复核过、放宽无效的回滚了；另一种「觉得紧了就松 5 个点」，没依据、没人复核。
+    后者是给自家红灯打麻药，不该算进化环在工作。
+    """
+    mo = _load_script('成熟度.py')
+
+    def _mk(p, entries, post=None):
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps(e, ensure_ascii=False) for e in entries]
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text("\n".join(lines) + "\n",
+                                                          encoding='utf-8', newline='\n')
+        last = entries[-1]
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b",
+                                             "thresholds": last['thresholds'],
+                                             "before": last['before'],
+                                             "changedAt": last['changedAt']})
+        hist = [{"at": at, "week": wk, "H": 0.20, "band": "healthy", "c": c,
+                 "e": 0.05, "tfb": 8.0, "f": 0.01} for at, wk, c in (post or [])]
+        if hist:
+            _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": hist})
+
+    B4 = {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02}
+    A4 = {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025}
+
+    # TMD-001：从没调过阈值 -> absent，既不加分也不判错
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-001', '成熟度·阈值纪律', '没调过阈值 -> absent，不加分也不判错、不阻塞升级',
+        disc.get('status') == 'absent' and a.get('upgradeBlocked') is False,
+        {'status': disc.get('status'), 'blocked': a.get('upgradeBlocked')},
+        expected='absent / blocked=False', actual=str(disc.get('status')))
+
+    # TMD-002：有依据、两周后实测仍达旧阈值 -> ok，算真证据
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, [{"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"}],
+            post=[("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-002', '成熟度·阈值纪律', '调整有依据且复核有效 -> ok，可作为 M4/M5 升档证据',
+        disc.get('status') == 'ok' and disc.get('reviewed') == 1
+        and a.get('upgradeBlocked') is False,
+        {'status': disc.get('status'), 'reviewed': disc.get('reviewed')},
+        expected='ok / reviewed=1', actual=str(disc.get('status')))
+
+    # TMD-003：已知无效（放宽后仍破新阈值）未纠正 -> pending-action，升级被拦且下一步先处理
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, [{"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"}],
+            post=[("2026-11-08T00:00:00Z", "2026-W45", 0.72),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.71)])
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+        step = a.get('nextStep') or ''
+    rec('TMD-003', '成熟度·阈值纪律', '已知无效的调整未纠正 -> pending-action，upgradeBlocked 且下一步先处理',
+        disc.get('status') == 'pending-action' and a.get('upgradeBlocked') is True
+        and disc.get('pendingAction') == ['2026-11-01T00:00:00Z'] and '先处理阈值纪律' in step,
+        {'status': disc.get('status'), 'blocked': a.get('upgradeBlocked'), 'step': step[:60]},
+        expected='pending-action / blocked / nextStep 点名', actual=str(disc.get('status')))
+
+    # TMD-004：调整没写依据 -> no-basis（违反「每次调整留档」），同样拦升档
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, [{"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": ""}],
+            post=[("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-004', '成熟度·阈值纪律', '调整没写依据 -> no-basis，没有依据的调整不算升档证据',
+        disc.get('status') == 'no-basis' and disc.get('withoutBasis') == 1
+        and a.get('upgradeBlocked') is True,
+        {'status': disc.get('status'), 'withoutBasis': disc.get('withoutBasis')},
+        expected='no-basis / withoutBasis=1 / blocked', actual=str(disc.get('status')))
+
+
 def test_maturity_gate_fit():
     """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。
 
@@ -3330,7 +3414,7 @@ def test_theory_coverage():
         {'total': out.get('total'), 'covered': out.get('covered'),
          'uncovered': out.get('uncovered'),
          'results': '%s/%s' % (out.get('resultsPassed'), out.get('resultsTotal'))},
-        expected='50/50 覆盖、无悬空',
+        expected='51/51 覆盖、无悬空',
         actual=str(out.get('covered')) + '/' + str(out.get('total')))
     shutil.rmtree(d0, ignore_errors=True)
 
@@ -3903,6 +3987,29 @@ def test_field_semantics():
         expected='模板含 found_phase；标记 recorded/legacy-unknown；时间字段拒收阶段标签',
         actual='bad=%d rows=%s' % (len(bad), [r.get('found_at_source') for r in rows]))
 
+    # 第 6 参是 detail **文件路径**，不是一段文字。旧版 `if ... and Path(...).exists()` 在
+    # 路径写错时把 detail 静默降级成空串：证据没了、台账里只剩一句摘要，而且没有任何提示。
+    # 现在路径不存在或文件为空一律退 2 且不落条目——宁可不记，也不记一条没有证据的条目。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        recp = SKILL / 'scripts' / '记录问题.py'
+        miss = run(f'{PY} {q(recp)} {q(p)} major VERIFY 缺证据 project {q(p / "nope.txt")}')
+        (p / 'empty.txt').write_text('', encoding='utf-8')
+        empty = run(f'{PY} {q(recp)} {q(p)} major VERIFY 空证据 project {q(p / "empty.txt")}')
+        jl = p / '.csiv' / 'issues.jsonl'
+        rows_after = len(jl.read_text(encoding='utf-8').splitlines()) if jl.exists() else 0
+        (p / 'ok.txt').write_text('证据行', encoding='utf-8')
+        good = run(f'{PY} {q(recp)} {q(p)} minor VERIFY 有证据 project {q(p / "ok.txt")}')
+        tail = json.loads(jl.read_text(encoding='utf-8').splitlines()[-1])
+    rec('SEM-006', '记录', 'detail 参数是文件路径：不存在或为空一律退 2 且不落条目，正常路径写入原文',
+        miss['exit_code'] == 2 and empty['exit_code'] == 2 and rows_after == 0
+        and good['exit_code'] == 0 and tail.get('detail') == '证据行',
+        {'missing': miss['exit_code'], 'empty': empty['exit_code'], 'rows': rows_after,
+         'tail': tail.get('detail')},
+        expected='rc=2 / rc=2 / 0 条 + 正常路径写入 detail',
+        actual='rc=%s/%s rows=%s detail=%r' % (miss['exit_code'], empty['exit_code'],
+                                               rows_after, tail.get('detail')))
+
 
 def test_auto_close():
     """AUTO-001..003：批量自动关闭只能关「处置已含沉淀」的那批，且写前必须备份。
@@ -4282,6 +4389,7 @@ def main():
     test_version_claim()
     test_metrics_theory()
     test_history_verify()
+    test_maturity_threshold_discipline()
     test_maturity_gate_fit()
     test_metrics_gate()
     test_gate_state()
