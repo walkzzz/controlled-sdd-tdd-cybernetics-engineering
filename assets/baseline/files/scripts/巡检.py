@@ -444,7 +444,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
     # 进脚注——否则一调完就天天红，人就学会无视这一行，等于把复核也变成噪声。
     tune: Dict[str, Any] = {"status": "unavailable", "reviews": []}
     try:
-        tune = _load("调参.py").review_adjustments(project)
+        tune = _load("调参.py").review_adjustments(project, risk=risk)
     except Exception as exc:                     # noqa: BLE001 - 复核失败不能带崩巡检
         tune = {"status": "unavailable", "reason": str(exc), "reviews": []}
     for rv in (tune.get("reviews") or []):
@@ -473,6 +473,13 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                 % (rv.get("changedAt"), float(rv.get("daysSince") or 0)))
         elif rv.get("status") == "log-corrupt":
             history_note.append("阈值调整日志有不可解析的行：这条调整无法复核，需手补")
+    # 「调整没写依据」是硬伤且要人补，进偏差；已知无效（pending-action）已由上面两条覆盖。
+    if (mat.get("thresholdDiscipline") or {}).get("status") == "no-basis":
+        findings.append({"item": "阈值调整缺依据",
+                         "detail": "%d 次调整没写 basis：没有依据的调整两周后无法判断该保留还是回滚，"
+                                   "等于把阈值当心情（升档证据也不成立）"
+                                   % ((mat.get("thresholdDiscipline") or {}).get("withoutBasis") or 0),
+                         "basis": "附录 B.1：每次调整留档"})
 
     entries = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
     val_entries = [h for h in entries
@@ -490,7 +497,9 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
             "H": (latest or {}).get("H"), "band": (latest or {}).get("band"),
             "tfb": (latest or {}).get("tfb"), "samples": len(hist),
             "maturity": {"level": mat["level"], "gate_fit": mat["gate_fit"],
-                         "gate_strength": mat["gate_strength"]},
+                         "gate_strength": mat["gate_strength"],
+                         "thresholdDiscipline": (mat.get("thresholdDiscipline") or {}).get("status"),
+                         "upgradeBlocked": mat.get("upgradeBlocked")},
             "gateEffect": {"status": eff.get("status"), "precision": eff.get("precision"),
                            "falsePositiveRate": eff.get("falsePositiveRate"),
                            "blocked": eff.get("blocked"), "reviewed": eff.get("reviewed"),
@@ -537,6 +546,10 @@ def render(r: Dict[str, Any]) -> str:
                     ge.get("status"), "门禁统计不可用（%s）" % (ge.get("status") or "无"))
     L += ["", "成熟度：**%s**；门禁适配：%s；门禁有效性：%s"
           % (r["maturity"]["level"], r["maturity"]["gate_fit"], eff_line)]
+    disc_status = r["maturity"].get("thresholdDiscipline")
+    if disc_status:
+        L[-1] += "；阈值纪律：%s%s" % (
+            disc_status, "（**拦升档**）" if r["maturity"].get("upgradeBlocked") else "")
     tr = r.get("tuneReview") or {}
     tr_line = {"effective": "历史调整均有效（放宽没代价 / 收紧已见效）",
                "marginal": "有调整判 marginal：站得住但余量被吃掉，继续观察",

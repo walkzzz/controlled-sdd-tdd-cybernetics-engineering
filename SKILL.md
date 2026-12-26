@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.37.0
+  version: 1.38.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.37.0
+version: 1.38.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -350,6 +350,10 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations}`。
 | `pending-action` | 已知无效的调整没纠正 | `upgradeBlocked=true`，`nextStep` 先处理纪律 |
 | `no-basis` | 调整没写依据 | `upgradeBlocked=true`，违反「每次调整留档」 |
 | `unknown` | 复核本身不可用 | 不冒充证据 |
+
+纪律同时出现在周报成熟度行（`阈值纪律：no-basis（**拦升档**）`）与 JSON `maturity.thresholdDiscipline/upgradeBlocked`；「调整没写依据」另进偏差（要人手补），而已知无效（`pending-action`）不重复报——它已经由 `tuneReview` 那条偏差覆盖。
+
+**换档位不许拿别档的调整判本档**：`--review` 只看记录的 `before`/`after`，不看记录属于哪一档，于是用金融档（90%）跑复核会把内部工具（60%）那次「放宽到 75」判成放宽过头，凭空造出一条「要回滚」。现在记录带 `risk`，异档记录标 `risk-mismatch` 留痕但**不评价**——和 `度量.py` 换档不沿用旧覆盖是同一条纪律。
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 

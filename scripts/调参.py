@@ -210,13 +210,18 @@ def _passes(dim: str, v: float, th: float) -> bool:
     return v >= th if dim in HIGHER_BETTER else v <= th
 
 
-def review_adjustments(project: Path, now: Optional[datetime] = None) -> Dict[str, Any]:
+def review_adjustments(project: Path, risk: Optional[str] = None,
+                       now: Optional[datetime] = None) -> Dict[str, Any]:
     """评价历史调整：每个维度比「调整后两周实测均值」与「旧阈值 / 新阈值」。
 
     三种结论刻意分开，因为它们对应三种完全不同的下一步：
     - 放宽无效（`rollback-needed`）→ 回滚，别再自我纵容；
     - 收紧无效（`escalate`）→ 升级干预/停线，**不能回滚**（回滚等于把刚暴露的问题盖回去）；
     - 落在中间（`marginal`）→ 继续观察，别急着再动。
+
+    `risk` 给了就只评价同档记录：不同风险档的阈值不是同一把尺子（内部工具 60% 与金融 90%
+    混在一起比，会把「金融档该收紧」读成「内部档放宽过头」）。异档记录标 `risk-mismatch`
+    留痕但不评价——和 `度量.py` 换档不沿用旧覆盖是同一条纪律。
     """
     me = _load("度量.py")
     now = now or _now()
@@ -240,6 +245,13 @@ def review_adjustments(project: Path, now: Optional[datetime] = None) -> Dict[st
         if adj.get("status") == "rollback":
             reviews.append({"status": "rolled-back", "changedAt": adj.get("changedAt"),
                             "note": "这条是回滚记录，不再评价"})
+            continue
+        rec_risk = str(adj.get("risk") or "")
+        if risk and rec_risk and rec_risk != risk:
+            reviews.append({"status": "risk-mismatch", "changedAt": adj.get("changedAt"),
+                            "recordRisk": rec_risk, "risk": risk,
+                            "note": "记录属于 %s 档，当前按 %s 档看：不同档的阈值不是同一把尺子，不评价"
+                                    % (rec_risk, risk)})
             continue
         before = adj.get("before") if isinstance(adj.get("before"), dict) else {}
         after = adj.get("thresholds") if isinstance(adj.get("thresholds"), dict) else {}
@@ -322,6 +334,8 @@ def review_adjustments(project: Path, now: Optional[datetime] = None) -> Dict[st
         status = "insufficient-post"
     elif any(r["status"] in ("log-corrupt", "unusable") for r in reviews):
         status = "partial"
+    elif all(r["status"] == "risk-mismatch" for r in reviews):
+        status = "risk-mismatch"
     elif any(r["status"] == "marginal" for r in reviews):
         status = "marginal"
     elif any(r["status"] == "effective" for r in reviews):
@@ -436,7 +450,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                          ensure_ascii=False))
         return 2
     if args.review or args.rollback:
-        rev = review_adjustments(project)
+        rev = review_adjustments(project, risk=args.risk)
         if args.rollback:
             rev["rollback"] = rollback(project, rev, args.note)
         print(json.dumps(rev, ensure_ascii=False, indent=None if args.json else 2))

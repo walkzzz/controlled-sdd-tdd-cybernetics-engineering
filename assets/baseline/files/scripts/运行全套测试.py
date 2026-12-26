@@ -2259,6 +2259,84 @@ def test_maturity_threshold_discipline():
         expected='no-basis / withoutBasis=1 / blocked', actual=str(disc.get('status')))
 
 
+def test_tune_review_risk_scope():
+    """TRX-001..002 + MATP-001：换档位不许拿别档的调整当自己的、纪律要出现在周报里。
+
+    `度量.py` 早就写了「换 --risk 档位时不沿用旧覆盖」，但复核这一侧漏了同一条纪律：
+    复核只看记录里的 before/after，不看记录属于哪一档——于是拿金融档（90%）跑复核，
+    会把内部工具（60%）那次「放宽到 75」判成放宽过头，凭空造出一条要回滚的结论。
+    另外：纪律判出来了却不出现在周报的成熟度行，人还是看不见——等于没判。
+    """
+    tune = SKILL / 'scripts' / '调参.py'
+    pt = _load_script('巡检.py')
+
+    def _mk(p):
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(json.dumps(
+            {"schema": 1, "status": "relax", "risk": "b2b",
+             "before": {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02},
+             "thresholds": {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025},
+             "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"},
+            ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b",
+                                             "thresholds": {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025},
+                                             "before": {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02},
+                                             "changedAt": "2026-11-01T00:00:00Z"})
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-08T00:00:00Z", "week": "2026-W45", "H": 0.20, "band": "healthy",
+             "c": 0.72, "e": 0.05, "tfb": 8.0, "f": 0.01},
+            {"at": "2026-11-15T00:00:00Z", "week": "2026-W46", "H": 0.20, "band": "healthy",
+             "c": 0.71, "e": 0.05, "tfb": 8.0, "f": 0.01}]})
+
+    # TRX-001：按别的档跑复核 -> 只标 risk-mismatch，不许凭空判「放宽无效要回滚」
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p)
+        r = run(f'{PY} {q(tune)} {q(p)} --risk fin --review --json')
+        o = json.loads(r['stdout'])
+    rec('TRX-001', '调参复核·档位', '换档位复核只标 risk-mismatch，不拿别档调整判本档生死',
+        o['status'] == 'risk-mismatch' and o['reviews'][0]['status'] == 'risk-mismatch'
+        and o['reviews'][0].get('recordRisk') == 'b2b' and r['exit_code'] == 0,
+        {'status': o.get('status'), 'review': o['reviews'][0].get('status'),
+         'recordRisk': o['reviews'][0].get('recordRisk')},
+        expected='risk-mismatch / 不产生 rollback-needed', actual=str(o.get('status')))
+
+    # TRX-002：本档仍要照常判（防止「过滤」把复核整体阉掉）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p)
+        r = run(f'{PY} {q(tune)} {q(p)} --risk b2b --review --json')
+        o = json.loads(r['stdout'])
+    rec('TRX-002', '调参复核·档位', '同档复核不受影响：放宽后实测 0.715 < 0.75 仍判 rollback-needed',
+        o['status'] == 'rollback-needed' and r['exit_code'] == 3,
+        {'status': o.get('status'), 'exit': r['exit_code']},
+        expected='rollback-needed / exit 3', actual='%s exit=%s' % (o.get('status'), r['exit_code']))
+
+    # MATP-001：纪律与「拦升档」要出现在周报成熟度行与 JSON 里
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(json.dumps(
+            {"schema": 1, "status": "relax", "risk": "b2b",
+             "before": {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02},
+             "thresholds": {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025},
+             "changedAt": "2026-11-01T00:00:00Z", "basis": ""},
+            ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-15T00:00:00Z", "week": "2026-W46", "H": 0.20, "band": "healthy"}]})
+        r = pt.inspect(p, 'b2b')
+        md = pt.render(r)
+        mat = r['maturity']
+        items = [f['item'] for f in r['findings']]
+    rec('MATP-001', '巡检·成熟度', '阈值纪律与「拦升档」进周报成熟度行，缺依据同时进偏差',
+        mat.get('thresholdDiscipline') == 'no-basis' and mat.get('upgradeBlocked') is True
+        and '阈值纪律：no-basis（**拦升档**）' in md and '阈值调整缺依据' in items,
+        {'disc': mat.get('thresholdDiscipline'), 'blocked': mat.get('upgradeBlocked'),
+         'items': items},
+        expected='no-basis / 拦升档 出现在周报与 findings',
+        actual=str(mat.get('thresholdDiscipline')))
+
+
 def test_maturity_gate_fit():
     """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。
 
@@ -4389,6 +4467,7 @@ def main():
     test_version_claim()
     test_metrics_theory()
     test_history_verify()
+    test_tune_review_risk_scope()
     test_maturity_threshold_discipline()
     test_maturity_gate_fit()
     test_metrics_gate()
