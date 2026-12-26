@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-26T15:45:10Z",
+  "generated": "2026-12-26T16:01:00Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -8,7 +8,7 @@
     "assets/批准记录.md": "71db95eff041490e08d7343b3d24dcc79256cf7ccc7f6009b3879061bb6cac8c",
     "assets/持续集成示例.yml": "9b4c7d5b43973930a50ead6ca53e5c9c1eb400ae44846cef9636d66eb1f2d30c",
     "assets/接口契约.md": "74bbfbcba13d3fcab0b44d53147511f50c456e38cf61afcdd14e13e7593a6a48",
-    "assets/理论覆盖.json": "ffb446e927e57fcea3e9e3116a53368d1c4eecfa2048d3dd713bba249495e5d4",
+    "assets/理论覆盖.json": "a71684906b3b0cd0b5f5200afbec2e4c7f6484c4e644bcc4f41e09ad8895a35f",
     "assets/验证矩阵.md": "b2789caa936cba163d83a9481dc9c5fb837346724cb73d3c1de29deca86f2e9e",
     "evals/adversarial-cases.md": "2c6f8924ca1aa1837873032b0d842e623ccab6b2eea0e2c25202cdcc384681a4",
     "README.md": "7ca483d6c2fb900ddf7ae2b7bc8c8171b515ac38ffac8a825ec990a0b589e326",
@@ -22,7 +22,7 @@
     "references/tdd-craft.md": "e2f51172dd2d5fa162c990504ba552b9b5ce3bcc74ec6f82c00453dc8f31c6c7",
     "references/templates.md": "312fa2e0f35e1be2d48c8c7898d07bd7693508ddf438a0723aa618017bbb4056",
     "references/workflow.md": "f30bbbdc0186d68c0b3934f5bb8991c81c4284e5e4b00cd30e07388bc5cee1f8",
-    "references/经验库.md": "e98757120f370d6fc5c0c75c40f02a121885f25250484af940298d5fa3672948",
+    "references/经验库.md": "2c1160916c547693a7270e4c13b35bd7ad848ab7bc848f3f8b2b8aaf5e199c44",
     "references/缺口清单.md": "aa04426c1f74348005719128a0cabc5e38c010ad4db2d2f87923945c7b8d164a",
     "scripts/check_state_commands.py": "9e1eef74d49a1c9d62f77289e0f8b4e16a5a4d4b4c37971c34e36c4a94ad435d",
     "scripts/check_traceability.py": "29cae4a4f69a574e7282626f869247bfcda3e0b9ec11be7697ca07a41677b11f",
@@ -51,11 +51,11 @@
     "scripts/自我迭代.py": "8bd2bd703ff01d5808bf98691fba9c1e188953ad54206b47e5af58aa936d62a1",
     "scripts/补字段.py": "a073940015edefeb1af6d29afc470adc0399ebd3297269796f1736df98c0e7a1",
     "scripts/记录问题.py": "af11c63249c9d244c42bd8b19bb94fee0226f3941a8732585a94e6900cd57cab",
-    "scripts/调参.py": "da678b95aba3ee6e2b4a74f59fa6c0e2bfc3cb6b81a1646365eb6e24dfd208dc",
-    "scripts/运行全套测试.py": "97ddbb089fd28f6ac5436a9b50850899fd49b747b00f89c9097d1caafde4a4b2",
+    "scripts/调参.py": "b3432a7c519a055e2d5f60741b76b2ab18e95d4ca53d23c323360ab34505d461",
+    "scripts/运行全套测试.py": "b90aeef40b3b87c0ef3fd9ec4d24934882838db573835d45bfebf0717076addb",
     "scripts/采集.py": "43e9ef8f0e233c88eebacf28a38bd586938323ff93da244d5bacd35217c5fd68",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
-    "SKILL.md": "24ade9962d7057dd507e2b7266a04f39d3bde8da95320e57cdef18feb0c072d4",
-    "变更记录.md": "a0dd44433645637db8d3bab0de6c99f8a99f79e413334d060e6b6917a034ee15"
+    "SKILL.md": "4a84e0b72d0a99398cc6d8d48abf9f633f15ed6e7b36094ffee64337b1fb99db",
+    "变更记录.md": "c69d897528653ee167727b7c6a37bbdbe4ba9fcf8b5c84b70e46c720a379c295"
   }
 }

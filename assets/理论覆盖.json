@@ -815,6 +815,19 @@
     "CHU-002",
     "CHU-003"
    ]
+  },
+  {
+   "id": "TUNEWRITE",
+   "kind": "治理",
+   "title": "被抢的时候不许写：--apply / rollback 在本档 state-churn 时拒绝并给嫌疑人（写盘只会被覆盖或覆盖别人）；churn 判据只看近 28 天观测（旧取值不当「还没完」的证据），越过窗口按 not-in-effect + persistedDays 处理",
+   "impl": [
+    "scripts/调参.py"
+   ],
+   "cases": [
+    "ADJ-024",
+    "WRT-001",
+    "WRT-002"
+   ]
   }
  ]
 }

@@ -1987,6 +1987,12 @@ def test_tune_thresholds():
 
     # ADJ-006..010：调完要评价（v1.35.0）。阈值只改「判红判绿」，不改变 H，
     # 所以评价逐维度比「调整后两周实测均值 vs 新旧阈值」，不能用 H 判。
+    def _drift(p, rows):
+        (p / '.csiv' / 'threshold-drift.jsonl').write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding='utf-8', newline='\n')
+
+
     def _tlog(proj, before, after, changed_at='2026-11-01T00:00:00Z'):
         lines = [json.dumps({"schema": 1, "status": "relax", "risk": "b2b",
                              "before": before, "thresholds": after,
@@ -2323,6 +2329,83 @@ def test_tune_thresholds():
         expected='state-churn / exit 3 / rebuildCount=2',
         actual='%s exit=%s' % (o.get('status'), r['exit_code']))
 
+    # ADJ-024：churn 会过期（v1.44.0）。台账里的旧取值永远躺在文件里，
+    # 若永久累计，「修好之后」这个项目也会一直 churn——把已处置的历史当成还没完的证据。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _drift(p, [{"at": "2026-09-20T00:00:00Z", "risk": "b2b",
+                    "changedAt": "2026-11-01T00:00:00Z", "activeChangedAt": None,
+                    "active": {"c": 0.78}, "recorded": A4, "diffDims": ["c"]},
+                   {"at": "2026-09-27T00:00:00Z", "risk": "b2b",
+                    "changedAt": "2026-11-01T00:00:00Z", "activeChangedAt": None,
+                    "active": {"c": 0.72}, "recorded": A4, "diffDims": ["c"]}])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        rv = o['reviews'][0]
+    rec('ADJ-024', '调参复核', '台账里的漂移都在 28 天窗口外 -> 不算 churn，按「一直没修」报 persistedDays',
+        o['status'] == 'not-in-effect' and rv['status'] == 'not-in-effect'
+        and (rv.get('persistedDays') or 0) >= 60,
+        {'status': o.get('status'), 'days': rv.get('persistedDays')},
+        expected='not-in-effect / persistedDays>=60（旧观测不算 churn）',
+        actual='%s %s' % (o.get('status'), rv.get('persistedDays')))
+
+    # WRT-001..002：被抢的时候不许写（v1.44.0）。回滚/落盘本身都是写：
+    # 同时有别人在写，要么被覆盖（白做），要么覆盖别人（制造新的不一致）——人只看到「越修越乱」，然后不看这一行了。
+    def _churn_ctx(p):
+        """该档已 churn：一条放宽记录 + 槽里是错值 + 近 28 天台账里另一个错值。"""
+        _tlog(p, B4, A4)
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _drift(p, [{"at": "2026-12-18T00:00:00Z", "risk": "b2b",
+                    "changedAt": "2026-11-01T00:00:00Z", "activeChangedAt": None,
+                    "active": {"c": 0.78}, "recorded": A4, "diffDims": ["c"]}])
+
+    # WRT-001：churn 下 --apply 拒绝（exit 3），且一个字节都不写
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _churn_ctx(p)
+        _hist(p, [("2026-12-03T00:00:00Z", "2026-W49", 0.22),
+                  ("2026-12-10T00:00:00Z", "2026-W50", 0.14),
+                  ("2026-12-17T00:00:00Z", "2026-W51", 0.06)])
+        before = (p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8')
+        r = run(f'{PY} {q(tune)} {q(p)} --risk b2b --apply --json')
+        o = json.loads(r['stdout'])
+        after = (p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8')
+        log_after = (p / '.csiv' / 'thresholds-log.jsonl').read_text(encoding='utf-8')
+    rec('WRT-001', '调参·写守卫', 'churn 期间 --apply 拒绝（退 3）并给嫌疑人，状态文件与日志零改动',
+        r['exit_code'] == 3 and (o.get('apply') or {}).get('status') == 'state-churn'
+        and before == after and log_after.count('\n') == 1,
+        {'exit': r['exit_code'], 'apply': (o.get('apply') or {}).get('status'),
+         'same': before == after},
+        expected='exit 3 / apply=state-churn / 文件未变',
+        actual='%s %s' % (r['exit_code'], (o.get('apply') or {}).get('status')))
+
+    # WRT-002：churn 下 rollback() 也拒绝。CLI 上其实不会同时出现「可回滚」和「正在被抢」
+    # （同一个 changedAt 只能二选一），这道守卫防的是**程序化调用**：复盘/巡检拿着旧 review
+    # 直接调 rollback，那正是「用一份过期判断去改一个正在被抢的文件」。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _churn_ctx(p)
+        synth = {"risk": "b2b", "reviews": [
+            {"status": "rollback-needed", "changedAt": "2026-11-01T00:00:00Z",
+             "dims": {"c": {"observed": 0.70, "after": 0.75, "status": "failed"}}}]}
+        before = (p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8')
+        rb = tune_mod.rollback(p, synth)
+        after = (p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8')
+        log_after = (p / '.csiv' / 'thresholds-log.jsonl').read_text(encoding='utf-8')
+    rec('WRT-002', '调参·写守卫', '拿着旧 review 程序化回滚时也要挡：本档正在被抢就拒绝，文件与日志零改动',
+        rb.get('status') == 'state-churn' and before == after
+        and log_after.count('\n') == 1 and '先按取证' in (rb.get('note') or ''),
+        {'status': rb.get('status'), 'same': before == after,
+         'note': (rb.get('note') or '')[:40]},
+        expected='state-churn / 文件未变 / note 指向先停写入者',
+        actual='%s same=%s' % (rb.get('status'), before == after))
+
     # ADJ-020：多档全貌是「看」不是「判」——不许在这里替任何一档下结论（退 0），只有状态文件读不懂才退 3
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)
@@ -2343,11 +2426,6 @@ def test_tune_thresholds():
 
     # ADJ-021..023：漂移台账（v1.42.0）。判「有别的写入者」不能只靠人跑过 --rebuild——
     # 现实里更常见的是「别人删了/回滚了文件，谁也没重建」，那样永远只报 not-in-effect，报到习惯为止。
-    def _drift(p, rows):
-        (p / '.csiv' / 'threshold-drift.jsonl').write_text(
-            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
-            encoding='utf-8', newline='\n')
-
     # ADJ-021：台账里已是另一个错值 + 当前这个错值 -> 两种生效值 = 有人在自己改，判 state-churn（source=drift）
     with tempfile.TemporaryDirectory() as d:
         p = Path(d)

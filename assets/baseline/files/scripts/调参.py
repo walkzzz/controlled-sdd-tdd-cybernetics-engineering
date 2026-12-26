@@ -52,7 +52,7 @@ import importlib.util
 import json
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -65,6 +65,7 @@ POST_MIN_WEEKS = 2      # 至少两周调整后观测才配下结论
 HIGHER_BETTER = {"c"}   # 变更覆盖率越高越好；e / tfb / f 越低越好
 DRIFT_LOG = "threshold-drift.jsonl"  # 漂移观测台账：记「被观测到的样子」，与记「人做的决定」的日志分开
 DRIFT_KEEP = 200        # 台账只留近期证据；审计底稿是 thresholds-log.jsonl，不是它
+CHURN_WINDOW_DAYS = 28  # 判「有人在抢」只看近 28 天的观测：更早的当成已处置的历史，否则修好也永不消停
 
 
 def _load(name: str):
@@ -522,9 +523,14 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
                 # 又被抹成 B，中间没人跑过 --rebuild，也是**有别的写入者**——只是没人替他记账。
                 # 之前的实现只数 rebuild 条数，于是「别人删了文件、没人重建」永远只报 not-in-effect，
                 # 一直报到大家习惯为止。
-                seen = [o for o in drift_history(project)
-                        if str(o.get("risk") or "") == rec_risk
-                        and str(o.get("changedAt")) == str(adj.get("changedAt"))]
+                raw_seen = [o for o in drift_history(project)
+                            if str(o.get("risk") or "") == rec_risk
+                            and str(o.get("changedAt")) == str(adj.get("changedAt"))]
+                # 只看近期：修好之后台账里的旧取值还在，永久累计会让这个项目永远 churn，
+                # 那等于把「已处置」的历史当成「还没完」的证据——和伪造历史一样坏，只是方向相反。
+                cutoff = (now or datetime.now(timezone.utc)) - timedelta(days=CHURN_WINDOW_DAYS)
+                seen = [o for o in raw_seen
+                        if (_parse_at(o.get("at")) or cutoff) >= cutoff]
                 vals = sorted({json.dumps(o.get("active") or {}, sort_keys=True, ensure_ascii=False)
                                for o in seen} | {json.dumps(dict(got), sort_keys=True, ensure_ascii=False)})
                 src = []
@@ -547,7 +553,8 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
                                                "被重建 %d 次" % len(rb_here) if "rebuild" in src else
                                                "被观测到 %d 种不同的生效值" % len(vals))})
                     continue
-                persist = _days_between(seen[0].get("at") if seen else obs.get("at"), obs.get("at"))
+                persist = _days_between(raw_seen[0].get("at") if raw_seen else obs.get("at"),
+                                        obs.get("at"))
                 reviews.append({"status": "not-in-effect", "changedAt": adj.get("changedAt"),
                                 "activeChangedAt": (slot or {}).get("changedAt"),
                                 "active": dict(got), "recorded": dict(want),
@@ -662,6 +669,29 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
             "unreviewedChain": [r["changedAt"] for r in chain]}
 
 
+def _churn_gate(project: Path, risk: str) -> Optional[Dict[str, Any]]:
+    """写盘前的统一守卫：本档正被人抢着改的时候，任何写动作都先停。
+
+    为什么连回滚也要拦：回滚本身是一次写。文件同时有两方在写时，回滚要么被对方覆盖（白做），
+    要么覆盖对方（制造新的不一致）——两种都会让下一次巡检判出更乱的 churn，而人只会看到
+    「越修越乱」，然后彻底不再看这一行。**先停掉写入者，再动手**，顺序反了做多少都白做。
+    """
+    try:
+        rev = review_adjustments(project, risk)
+    except Exception:                                  # noqa: BLE001 - 守卫读不到就别挡路，交给下游守卫
+        return None
+    churn = [r for r in (rev.get("reviews") or []) if r.get("status") == "state-churn"]
+    if not churn:
+        return None
+    sp = churn[-1].get("suspects") or {}
+    return {"status": "state-churn", "risk": risk, "changedAt": churn[-1].get("changedAt"),
+            "source": churn[-1].get("source"), "suspects": sp,
+            "note": "本档阈值状态正被反复改动（%s）：先按取证把写入者停掉再动手——"
+                    "现在写盘只会被覆盖，或者覆盖别人（%s）"
+                    % ("、".join(churn[-1].get("source") or []),
+                       sp.get("note") or "取证不可用")}
+
+
 def rollback(project: Path, review: Dict[str, Any], note: str = "") -> Dict[str, Any]:
     """撤销一次「放宽无效」的调整：把阈值写回该次的 `before`，并留档。
 
@@ -672,6 +702,11 @@ def rollback(project: Path, review: Dict[str, Any], note: str = "") -> Dict[str,
     if not cands:
         return {"status": "nothing-to-rollback",
                 "note": "没有判为「放宽无效」的调整：收紧无效请升级干预，不要回滚"}
+    gate = _churn_gate(project, str(review.get("risk") or "") or
+                       str(next((a for a in _read_log(project)
+                                 if a.get("changedAt") == cands[-1]["changedAt"]), {}).get("risk") or ""))
+    if gate:
+        return gate
     target = cands[-1]
     log = _read_log(project)
     src = next((a for a in reversed(log) if a.get("changedAt") == target["changedAt"]), None)
@@ -807,6 +842,9 @@ def apply_proposal(project: Path, prop: Dict[str, Any], note: str = "") -> Dict[
     """落盘：写 `.csiv/thresholds.json` 并把依据追加到最新一条历史的 `interventions`。"""
     if prop["status"] == "hold":
         return {"status": "nothing-to-apply", "note": "建议是 hold：不动阈值才是正确的动作"}
+    gate = _churn_gate(project, prop["risk"])
+    if gate:
+        return gate
     if (prop.get("cooldown") or {}).get("active"):
         return {"status": "cooldown", "cooldown": prop["cooldown"],
                 "note": "距上次调整不足 %d 天：先观察，再谈下一次（每周都调等于没阈值）"
@@ -895,7 +933,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(json.dumps(prop, ensure_ascii=False, indent=None if args.json else 2))
     if prop["status"] in ("insufficient-data", "metrics-corrupted"):
         return 2
-    if args.apply and prop.get("apply", {}).get("status") == "cooldown":
+    if args.apply and prop.get("apply", {}).get("status") in ("cooldown", "state-churn"):
         return 3
     return 0
 
