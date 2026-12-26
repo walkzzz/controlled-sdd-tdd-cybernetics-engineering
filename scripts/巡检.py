@@ -243,7 +243,8 @@ def laws_table(latest: Optional[Dict[str, Any]], structure: Dict[str, Any],
     return laws
 
 
-def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = None,
+            no_drift_record: bool = False) -> Dict[str, Any]:
     mo, me = _load("成熟度.py"), _load("度量.py")
     gate_mod = _load("度量门.py")
     mat = mo.assess(project)
@@ -452,6 +453,20 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
         slots_ov = _load("调参.py").slots_overview(project)
     except Exception as exc:                     # noqa: BLE001
         slots_ov = {"status": "unavailable", "reason": str(exc), "slots": {}}
+    # 观测落账：巡检是外环的心跳，由它记下「这一周看到的样子」。复核本身保持只读——
+    # 让 `--review` 写盘会让「查一下」变成「改一下」，那是另一类事故（人不敢查了）。
+    # 去重按天：人一天跑三次巡检不该算三次观测，否则「两种不同值」会被自己刷出来。
+    drift_rec: List[Dict[str, Any]] = []
+    if not no_drift_record:
+        try:
+            tune_mod = _load("调参.py")
+            for rv in (tune.get("reviews") or []):
+                ob = rv.get("observation")
+                if isinstance(ob, dict) and ob.get("changedAt"):
+                    drift_rec.append(dict(tune_mod.record_drift(project, ob),
+                                          changedAt=ob.get("changedAt")))
+        except Exception as exc:                 # noqa: BLE001 - 记账失败不能带崩巡检
+            drift_rec.append({"status": "error", "reason": str(exc)})
     for rk, sv in (slots_ov.get("slots") or {}).items():
         if rk != risk and (sv.get("adjusted") or 0) > 0 and not sv.get("inEffect"):
             history_note.append("阈值覆盖 · %s 档：调过 %d 次、最近 %s，但当前生效值不是它"
@@ -474,18 +489,27 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                              "basis": "控制律③：收紧无效升级，不许回滚"})
         elif rv.get("status") == "not-in-effect":
             findings.append({"item": "阈值调整未生效",
-                             "detail": "%s 那次调整在日志里有、在生效值里没有（当前生效来自 %s）："
+                             "detail": "%s 那次调整在日志里有、在生效值里没有（当前生效来自 %s）%s："
                                        "`调参.py --rebuild` 按日志重建生效值（保留原时间线），别手改 JSON"
-                                       % (rv.get("changedAt"), rv.get("activeChangedAt") or "无任何生效槽"),
+                                       % (rv.get("changedAt"), rv.get("activeChangedAt") or "无任何生效槽",
+                                          ("，这个错值已连续被看到 %s 天" % rv.get("persistedDays"))
+                                          if rv.get("persistedDays") not in (None, 0, 0.0) else ""),
                              "basis": "控制律③：记录与生效状态必须一致（纸面调整不算调整）"})
         elif rv.get("status") == "state-churn":
             sn = rv.get("snapshot") or {}
+            src = rv.get("source") or (["rebuild"] if (rv.get("rebuildCount") or 0) >= 2 else ["drift"])
+            how = []
+            if "rebuild" in src:
+                how.append("被重建 %d 次" % (rv.get("rebuildCount") or 0))
+            if "drift" in src:
+                how.append("被连着几周看到 %d 种不同的生效值（没人跑过 --rebuild，它自己变的）"
+                           % (rv.get("observedValues") or 0))
             findings.append({"item": "阈值状态反复被改",
-                             "detail": "%s 那次调整已被重建 %d 次（差异维度：%s）：值被反复抹掉，"
+                             "detail": "%s 那次调整%s（差异维度：%s）：值被反复抹掉，"
                                        "说明有别的写入者在改同一个 .csiv/thresholds.json。"
-                                       "先查是谁在写（另一条流水线 --apply / 手改 / 分支合并），"
+                                       "先查是谁在写（另一条流水线 --apply / 手改 / 分支合并 / git checkout），"
                                        "停掉再重建——否则每周都会重演"
-                                       % (rv.get("changedAt"), rv.get("rebuildCount") or 0,
+                                       % (rv.get("changedAt"), "、".join(how),
                                           "、".join(sn.get("diffDims") or []) or "—"),
                              "basis": "控制律③：同一处分歧复发=根因没除，不是检查不够"})
         elif rv.get("status") == "unreviewed-chain":
@@ -561,6 +585,7 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
             "thresholdSlots": {"status": slots_ov.get("status"),
                                "slotCount": slots_ov.get("slotCount"),
                                "slots": slots_ov.get("slots") or {}},
+            "driftRecord": drift_rec,
             "laws": laws, "quarantine": quar, "mutation": mutation,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
@@ -734,6 +759,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--risk", default="b2b", choices=("internal", "b2b", "financial"))
     ap.add_argument("--layers", help="结构体检用的层级统计 JSON")
     ap.add_argument("--print", action="store_true", help="只打印，不写 .csiv/周报.md")
+    ap.add_argument("--no-drift-record", action="store_true",
+                    help="这次巡检不往 .csiv/threshold-drift.jsonl 记观测（纯读模式，判据仍用已有台账）")
     args = ap.parse_args(argv)
     project = Path(args.project).resolve()
     if not project.is_dir():
@@ -746,7 +773,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (OSError, ValueError) as exc:
             print(json.dumps({"status": "error", "reason": "层级统计不可解析: %s" % exc}, ensure_ascii=False))
             return 2
-    r = inspect(project, args.risk, layers_raw)
+    r = inspect(project, args.risk, layers_raw, no_drift_record=args.no_drift_record)
     text = render(r)
     if args.print:
         print(text)

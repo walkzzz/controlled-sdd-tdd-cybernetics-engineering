@@ -63,7 +63,7 @@ python scripts/调参.py <项目根> --risk b2b         # 控制律③：连续�
 python scripts/调参.py <项目根> --review --rollback # 两周后复核：放宽无效回滚、收紧无效升级（回滚被拒）；日志↔生效值不符判 not-in-effect
 python scripts/调参.py <项目根> --rebuild          # not-in-effect 的修法：按日志重建本档生效值，保留原时间线（不偷续冷却期）；同一条被重建第二次 -> state-churn 退 3（有别的写入者在改文件）
 python scripts/调参.py <项目根> --slots --json     # 多档全貌：逐档「调过几次 / 最近日期 / 是否生效」，周报「阈值覆盖」行同源
-python scripts/巡检.py <项目根> --print      # 周报自动复核阈值调整：无效进偏差，未到期/证据不足只进脚注
+python scripts/巡检.py <项目根> --print      # 周报自动复核阈值调整：无效进偏差，未到期/证据不足只进脚注；顺带把「记录≠生效」的观测记进 .csiv/threshold-drift.jsonl（--no-drift-record 纯读）
 python scripts/混沌.py                       # 定律 6 主动抽样：临时副本里注入坏状态，判「不静默/不假绿/可恢复」；--only CHA-003 单跑
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测
 python scripts/接线.py <项目根> --risk b2b                   # dry-run 看计划；--apply 落 L1/L2/L3 + .csiv/layers.json 骨架（空槽位为 null）

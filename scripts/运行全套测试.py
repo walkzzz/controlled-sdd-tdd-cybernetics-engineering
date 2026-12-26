@@ -1883,6 +1883,7 @@ def test_tune_thresholds():
     也没有东西拦住「这周觉得紧了就松 10 个点」。这五条钉住方向、幅度、冷却与生效。
     """
     tune = SKILL / 'scripts' / '调参.py'
+    tune_mod = _load_script('调参.py')
     me = _load_script('度量.py')
 
     def _hist(proj, rows):
@@ -2340,6 +2341,77 @@ def test_tune_thresholds():
         actual='%s/%s -> %s/%s' % (o1.get('status'), r1['exit_code'],
                                    o2.get('status'), r2['exit_code']))
 
+    # ADJ-021..023：漂移台账（v1.42.0）。判「有别的写入者」不能只靠人跑过 --rebuild——
+    # 现实里更常见的是「别人删了/回滚了文件，谁也没重建」，那样永远只报 not-in-effect，报到习惯为止。
+    def _drift(p, rows):
+        (p / '.csiv' / 'threshold-drift.jsonl').write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding='utf-8', newline='\n')
+
+    # ADJ-021：台账里已是另一个错值 + 当前这个错值 -> 两种生效值 = 有人在自己改，判 state-churn（source=drift）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _drift(p, [{"at": "2026-12-18T00:00:00Z", "risk": "b2b",
+                    "changedAt": "2026-11-01T00:00:00Z", "activeChangedAt": None,
+                    "active": {"c": 0.78}, "recorded": A4, "diffDims": ["c"]}])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        rv = o['reviews'][0]
+    rec('ADJ-021', '调参复核', '没人跑过 --rebuild，但台账里生效值变过 -> state-churn（source=drift）退 3',
+        r['exit_code'] == 3 and o['status'] == 'state-churn'
+        and rv['status'] == 'state-churn' and rv.get('source') == ['drift']
+        and rv.get('observedValues') == 2 and (rv.get('observation') or {}).get('changedAt'),
+        {'exit': r['exit_code'], 'status': o.get('status'), 'src': rv.get('source'),
+         'vals': rv.get('observedValues')},
+        expected='state-churn / drift / 2 种值 / exit 3',
+        actual='%s %s %s' % (o.get('status'), rv.get('source'), rv.get('observedValues')))
+
+    # ADJ-022：两周都是同一个错值 -> 不是 churn，是「一直没修」，报 persistedDays（给的是持续时长，不是抖动）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _drift(p, [{"at": "2026-12-14T00:00:00Z", "risk": "b2b",
+                    "changedAt": "2026-11-01T00:00:00Z", "activeChangedAt": None,
+                    "active": {"c": 0.85}, "recorded": A4, "diffDims": ["c"]}])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        rv = o['reviews'][0]
+    rec('ADJ-022', '调参复核', '两周同一个错值 -> not-in-effect（不是 churn），并给出「已持续 N 天」',
+        r['exit_code'] == 3 and rv['status'] == 'not-in-effect'
+        and isinstance(rv.get('persistedDays'), float) and rv['persistedDays'] >= 10,
+        {'status': rv.get('status'), 'days': rv.get('persistedDays')},
+        expected='not-in-effect / persistedDays>=10',
+        actual='%s %s' % (rv.get('status'), rv.get('persistedDays')))
+
+    # ADJ-023：台账去重带上取值——同值重复跑不灌水，同一天值真变了必须记两条；坏行只丢该行
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        base = {"at": "2026-12-20T09:00:00Z", "risk": "b2b",
+                "changedAt": "2026-11-01T00:00:00Z", "active": {"c": 0.85},
+                "recorded": {"c": 0.75}, "diffDims": ["c"]}
+        s1 = tune_mod.record_drift(p, dict(base))
+        s2 = tune_mod.record_drift(p, dict(base, at="2026-12-20T17:00:00Z"))
+        s3 = tune_mod.record_drift(p, dict(base, at="2026-12-20T18:00:00Z", active={"c": 0.78}))
+        with (p / '.csiv' / 'threshold-drift.jsonl').open('a', encoding='utf-8', newline='\n') as f:
+            f.write('{坏行不是 JSON\n')
+        rows = tune_mod.drift_history(p)
+    rec('ADJ-023', '调参·漂移台账', '同值重复巡检只留一条、同日改值记两条、坏行只丢该行',
+        s1['status'] == 'appended' and s2['status'] == 'updated'
+        and s3['status'] == 'appended' and s3['rows'] == 2 and len(rows) == 2
+        and sorted(str(r['active']['c']) for r in rows) == ['0.78', '0.85'],
+        {'s1': s1['status'], 's2': s2['status'], 's3': s3['status'],
+         'rows': s3['rows'], 'read_back': len(rows)},
+        expected='appended/updated/appended，2 行且两种取值',
+        actual='%s/%s/%s rows=%s' % (s1['status'], s2['status'], s3['status'], s3['rows']))
+
 
 def test_patrol_tune_review():
     """TNR-001..004：巡检必须主动问「上次调阈值管用没」，且分清「要动手」与「还不到时候」。
@@ -2554,6 +2626,45 @@ def test_patrol_tune_review():
         expected='周报两档并列 / b2b 生效 / financial 未生效 / 只进脚注',
         actual=str({k: v.get('inEffect') for k, v in slots.items()}))
 
+    # TNR-009：巡检连着看两周——第一周只是「没生效」，第二周值变了就是「有人在改」。
+    # 这条钉住「外环自己会记账」：不靠人记得手动跑 --review，也不靠有人跑过 --rebuild。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(json.dumps(
+            {"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+             "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具"},
+            ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-08T00:00:00Z", "week": "2026-W45", "H": 0.20, "band": "healthy",
+             "c": 0.86, "e": 0.05, "tfb": 8.0, "f": 0.01}]})
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        r1 = pt.inspect(p, 'b2b')
+        it1 = [f['item'] for f in r1['findings']]
+        rec1 = r1.get('driftRecord') or []
+        # 第二周：值换成另一个错值（同一天也算——一天内翻转更该抓）
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": {"c": 0.78}}},
+                                             "thresholds": {"c": 0.78}})
+        r2 = pt.inspect(p, 'b2b')
+        it2 = [f['item'] for f in r2['findings']]
+        md2 = pt.render(r2)
+        churn_detail = next((f['detail'] for f in r2['findings']
+                             if f['item'] == '阈值状态反复被改'), '')
+        # 纯读模式不许写台账
+        before = (p / '.csiv' / 'threshold-drift.jsonl').read_text(encoding='utf-8')
+        pt.inspect(p, 'b2b', no_drift_record=True)
+        after = (p / '.csiv' / 'threshold-drift.jsonl').read_text(encoding='utf-8')
+    rec('TNR-009', '巡检·漂移台账', '巡检自己记观测：首周「未生效」、次周值变了判「反复被改」，--no-drift-record 不写盘',
+        '阈值调整未生效' in it1 and (rec1[0]['status'] if rec1 else None) == 'appended'
+        and '阈值状态反复被改' in it2 and '它自己变的' in churn_detail
+        and '阈值状态被反复抹掉' in md2 and before == after,
+        {'it1': it1, 'it2': it2, 'rec': rec1[:1], 'readonly_kept': before == after},
+        expected='首周 not-in-effect + appended；次周 state-churn（drift）；纯读不写',
+        actual='%s -> %s' % (it1, it2))
+
 
 def test_maturity_threshold_discipline():
     """TMD-001..004：M4「按逃逸率调阈值」要证据，不是「调过阈值」。
@@ -2711,6 +2822,32 @@ def test_maturity_threshold_discipline():
         expected='pending-action / churn=1 / adjusted=1（不是 3）/ blocked',
         actual='%s churn=%s adj=%s' % (disc.get('status'), disc.get('churn'),
                                        disc.get('adjusted')))
+
+    # TMD-008：churn 来源是漂移台账（没人跑过 --rebuild）也必须拦升档——
+    # 否则「另一个人每周把文件改回去」这件事在定级里完全不存在，M4 照发。
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, [{"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"}],
+            post=[("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                             "byRisk": {"b2b": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        (p / '.csiv' / 'threshold-drift.jsonl').write_text(
+            json.dumps({"at": "2026-12-18T00:00:00Z", "risk": "b2b",
+                        "changedAt": "2026-11-01T00:00:00Z", "activeChangedAt": None,
+                        "active": {"c": 0.78}, "recorded": A4, "diffDims": ["c"]},
+                       ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-008', '成熟度·阈值纪律', '漂移判出的 churn（无任何 rebuild）同样计入 pending-action 拦升档',
+        disc.get('status') == 'pending-action' and disc.get('churn') == 1
+        and a.get('upgradeBlocked') is True,
+        {'status': disc.get('status'), 'churn': disc.get('churn'),
+         'blocked': a.get('upgradeBlocked')},
+        expected='pending-action / churn=1（drift）/ blocked',
+        actual='%s churn=%s' % (disc.get('status'), disc.get('churn')))
 
 
 def test_tune_review_risk_scope():

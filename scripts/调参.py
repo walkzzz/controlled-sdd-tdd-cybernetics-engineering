@@ -62,6 +62,8 @@ TREND_LOOKBACK = 4     # 判「连续上升」最多回看几周
 REVIEW_AFTER_DAYS = 14  # 调整后至少两周才评价，和冷却期同一个道理
 POST_MIN_WEEKS = 2      # 至少两周调整后观测才配下结论
 HIGHER_BETTER = {"c"}   # 变更覆盖率越高越好；e / tfb / f 越低越好
+DRIFT_LOG = "threshold-drift.jsonl"  # 漂移观测台账：记「被观测到的样子」，与记「人做的决定」的日志分开
+DRIFT_KEEP = 200        # 台账只留近期证据；审计底稿是 thresholds-log.jsonl，不是它
 
 
 def _load(name: str):
@@ -85,6 +87,18 @@ def _parse_at(s: Any) -> Optional[datetime]:
         return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _days_between(a: Any, b: Any) -> Optional[float]:
+    """两个时刻相差几天（a→b）；任一不可解析就不给数——不给数比给 0 强，0 会被读成「刚刚」。"""
+    ta, tb = _parse_at(a), _parse_at(b)
+    if ta is None or tb is None:
+        return None
+    return round((tb - ta).total_seconds() / 86400.0, 1)
 
 
 def _measured(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -143,6 +157,67 @@ def _write_state(project: Path, risk: str, payload: Dict[str, Any]) -> Dict[str,
     tmp.replace(tf)
     return {"status": "written", "path": str(tf), "slots": sorted(slots),
             "preserved": sorted(r for r in slots if r != str(risk))}
+
+
+def drift_history(project: Path) -> List[Dict[str, Any]]:
+    """读漂移观测台账 `.csiv/threshold-drift.jsonl`：谁在什么时候看见「记录≠生效」。
+
+    为什么另开一份台账，而不复用 thresholds-log.jsonl：那份日志记的是**人做的决定**
+    （调了、回滚了、重建了），这份记的是**系统被观测到的样子**（第 3 周去核对，生效值是 X）。
+    混在一起，就无法回答「没人动过它，它是自己变的吗」——而这正是判断「另一个写入者」的唯一线索。
+
+    台账是**追加型观测记录**，坏了不致命：解析不了一行只丢那一行，不因一行手写坏而整份判不出。
+    """
+    p = project / ".csiv" / DRIFT_LOG
+    out: List[Dict[str, Any]] = []
+    if p.exists():
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:                        # noqa: BLE001 - 观测行坏了只丢这一行
+                continue
+            if isinstance(d, dict) and d.get("changedAt") is not None:
+                out.append(d)
+    return out
+
+
+def record_drift(project: Path, obs: Dict[str, Any]) -> Dict[str, Any]:
+    """把一次「记录≠生效」的观测落账（同一天、同档、同 changedAt、**同一个错值**只留最后一条）。
+
+    去重理由是防灌水：人一天跑三次巡检看到同一个错值，不该算三次观测，否则「观测到两种不同值」
+    会被自己刷出来。所以指纹里带上了生效值本身——**同一天里值真的变了，就是要记两条**：
+    一天内 A→B 的翻转不是噪声，是有人正在改文件，恰恰最该被抓。
+    台账保留最近 `DRIFT_KEEP` 条：它是判断漂移的近期证据，不是审计底稿（审计底稿是 thresholds-log）。
+    """
+    if not isinstance(obs, dict) or not obs.get("changedAt"):
+        return {"status": "skipped", "reason": "观测缺 changedAt：不记（不知道在说哪次调整）"}
+    path = project / ".csiv" / DRIFT_LOG
+    rows = drift_history(project)
+
+    def _fp(active: Any) -> str:
+        return json.dumps(active or {}, sort_keys=True, ensure_ascii=False)
+
+    day = str(obs.get("at") or "")[:10]
+    key = (day, str(obs.get("risk") or ""), str(obs.get("changedAt")), _fp(obs.get("active")))
+    same = [r for r in rows
+            if (str(r.get("at") or "")[:10], str(r.get("risk") or ""),
+                str(r.get("changedAt")), _fp(r.get("active"))) == key]
+    if same:
+        rows[rows.index(same[-1])] = obs             # 同一天同一件事同一取值：覆盖，不追加
+        act = "updated"
+    else:
+        rows.append(obs)
+        act = "appended"
+    rows = rows[-DRIFT_KEEP:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+                   encoding="utf-8", newline="\n")
+    tmp.replace(path)
+    return {"status": act, "path": str(path), "rows": len(rows)}
 
 
 def propose(project: Path, risk: str) -> Dict[str, Any]:
@@ -387,9 +462,44 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
             same = bool(want) and all(k in got and abs(float(got[k]) - float(v)) <= 1e-9
                                       for k, v in want.items())
             if not same:
+                dims_bad = sorted(k for k in want
+                                  if k not in got or abs(float(got.get(k, float("nan"))) - float(want[k])) > 1e-9)
+                obs = {"at": _now_iso(), "risk": rec_risk, "changedAt": adj.get("changedAt"),
+                       "activeChangedAt": (slot or {}).get("changedAt"),
+                       "active": dict(got), "recorded": dict(want), "diffDims": dims_bad}
+                # 关键判据不在「这一次不一致」，而在「以前是不是另一个错值」：同一处状态先被抹成 A、
+                # 又被抹成 B，中间没人跑过 --rebuild，也是**有别的写入者**——只是没人替他记账。
+                # 之前的实现只数 rebuild 条数，于是「别人删了文件、没人重建」永远只报 not-in-effect，
+                # 一直报到大家习惯为止。
+                seen = [o for o in drift_history(project)
+                        if str(o.get("risk") or "") == rec_risk
+                        and str(o.get("changedAt")) == str(adj.get("changedAt"))]
+                vals = sorted({json.dumps(o.get("active") or {}, sort_keys=True, ensure_ascii=False)
+                               for o in seen} | {json.dumps(dict(got), sort_keys=True, ensure_ascii=False)})
+                src = []
+                if len(rb_here) >= 2:
+                    src.append("rebuild")
+                if len(vals) >= 2:
+                    src.append("drift")
+                if src:
+                    reviews.append({"status": "state-churn", "changedAt": adj.get("changedAt"),
+                                    "rebuildCount": len(rb_here), "source": src,
+                                    "observedValues": len(vals), "observation": obs,
+                                    "snapshot": (obs if not rb_here else
+                                                 next((r.get("snapshot") for r in reversed(rb_here)
+                                                       if isinstance(r.get("snapshot"), dict)), obs)),
+                                    "note": "这条调整的生效值在变（%s）：%s。值不会自己变，"
+                                            "说明有别的写入者在改同一个 thresholds.json"
+                                            "（另一条流水线 / 手改 / 分支合并）。先查谁在写，再谈这条调整有没有用"
+                                            % ("+".join(src),
+                                               "被重建 %d 次" % len(rb_here) if "rebuild" in src else
+                                               "被观测到 %d 种不同的生效值" % len(vals))})
+                    continue
+                persist = _days_between(seen[0].get("at") if seen else obs.get("at"), obs.get("at"))
                 reviews.append({"status": "not-in-effect", "changedAt": adj.get("changedAt"),
                                 "activeChangedAt": (slot or {}).get("changedAt"),
                                 "active": dict(got), "recorded": dict(want),
+                                "observation": obs, "persistedDays": persist,
                                 "note": "日志说这条调过，但 %s 档当前生效值不是它（生效来自 %s）："
                                         "调整被覆盖或状态丢失，必须重建——否则「调过阈值」只是纸面事实"
                                         % (rec_risk, (slot or {}).get("changedAt") or "无任何生效槽")})

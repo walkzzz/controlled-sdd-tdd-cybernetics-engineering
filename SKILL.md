@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.41.0
+  version: 1.42.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.41.0
+version: 1.42.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -388,6 +388,14 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations, inacti
 - `--review` 独立认得这件事（不必等人再跑一次 `--rebuild`）：某条记录被重建 ≥2 次 → 该条判 `state-churn`、不评价，顶层状态按 `need > churn > inactive > short > partial > risk-mismatch > chain > marginal > effective > not-due` 让位，**退 3**。
 - 巡检进偏差「阈值状态反复被改」并写明「先查谁在写」；定级里 churn 计入 `pending-action`（拦升档）——状态反复被抹掉时，「按逃逸率调阈值」这句承诺随时可能不成立。
 - **重建记录不算一次调整**：定级分母只数真调整（`rollback`/`rebuild` 都剔除）。这条曾是缺陷——把 rebuild 元事件数进分母，3 次调整会被读成 5 次，「都复核过」永远不成立；同一个 `changedAt` 上的 `re-materialized` 脚注还会覆盖掉 `state-churn`，把「有人在抢文件」读成 `absent`。
+
+**判「有人在抢文件」不能只靠「有人跑过 `--rebuild`」**。1.41 的 churn 判据是「同一条调整被重建 ≥2 次」，可现实里更常见的形态是：**别人把文件删了/回滚了/checkout 覆盖了，谁也没重建**。那时每周只报一次 `not-in-effect`，报到大家习惯为止——诊断还在，重心却没了。所以观测本身要落账：
+
+- 巡检（外环心跳）把每次「记录≠生效」写进 `.csiv/threshold-drift.jsonl`：`{at, risk, changedAt, activeChangedAt, active, recorded, diffDims}`。这份台账记的是**被观测到的样子**，与记「人做的决定」的 `thresholds-log.jsonl` 分开——混在一起就回答不了「没人动过它，它是自己变的吗」。
+- 判据从「这一次不一致」换成「**历史上是不是另一个错值**」：同一处调整出现 ≥2 种生效值 → `state-churn`（`source=drift`，与 `source=rebuild` 可并列），巡检文案直接说「没人跑过 --rebuild，它自己变的」。
+- 只有一种错值、一直没修 → 仍是 `not-in-effect`，但带上 `persistedDays`（「这个错值已连续被看到 N 天」）。**持续未处置**和**反复变化**是两种病，处置也不同：前者去修，后者先查谁在写。
+- 去重指纹带取值：同一天同一错值重复巡检只留一条（人一天跑三次不算三次观测），**同一天值真的变了必须记两条**——一天内 A→B 的翻转不是噪声，是有人正在改文件。
+- `--review` 保持只读（查一下不该等于改一下）；要纯读用 `巡检.py --no-drift-record`。台账坏行只丢该行，不因一行手写坏而整份判不出。
 
 **多档全貌：被判的只有本档，但别档的状态必须先看见**。纪律是「换档位不许拿别档的调整判本档」，实现上很容易走成另一头——眼睛只盯本档，别档的调整烂在盘里没人管。`slots_overview()` 逐档给出 `{adjusted, lastChangedAt, hasSlot, inEffect, thresholds}`，周报固定一行：
 

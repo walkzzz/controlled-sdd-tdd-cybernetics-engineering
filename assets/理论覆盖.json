@@ -784,6 +784,23 @@
     "TNR-008",
     "ADJ-020"
    ]
+  },
+  {
+   "id": "TUNEDRIFT",
+   "kind": "治理",
+   "title": "漂移看历史不看当下：巡检把「记录≠生效」的观测落进 .csiv/threshold-drift.jsonl（同值同天去重、同日改值必记两条、坏行只丢该行），生效值变过 >=2 种即判 state-churn（无需人跑 --rebuild），同一错值则给 persistedDays；--review 只读、--no-drift-record 纯读；drift churn 也拦升档",
+   "impl": [
+    "scripts/调参.py",
+    "scripts/巡检.py",
+    "scripts/成熟度.py"
+   ],
+   "cases": [
+    "ADJ-021",
+    "ADJ-022",
+    "ADJ-023",
+    "TNR-009",
+    "TMD-008"
+   ]
   }
  ]
 }
