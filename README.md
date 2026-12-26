@@ -61,6 +61,7 @@ python scripts/度量门.py <项目根> --review tp|fp --note "为什么"  # 给
 python scripts/度量门.py <项目根> --effect          # 门禁有效性：命中率 ≥50% 且误报 ≤20% 才判可升档；样本<5 只报计数
 python scripts/调参.py <项目根> --risk b2b         # 控制律③：连续两周上升才放宽、跌破预警立即收紧、14 天冷却（按档算）；--apply 落盘并让度量.py 生效
 python scripts/调参.py <项目根> --review --rollback # 两周后复核：放宽无效回滚、收紧无效升级（回滚被拒）；日志↔生效值不符判 not-in-effect
+python scripts/调参.py <项目根> --rebuild          # not-in-effect 的修法：按日志重建本档生效值，保留原时间线（不偷续冷却期）
 python scripts/巡检.py <项目根> --print      # 周报自动复核阈值调整：无效进偏差，未到期/证据不足只进脚注
 python scripts/混沌.py                       # 定律 6 主动抽样：临时副本里注入坏状态，判「不静默/不假绿/可恢复」；--only CHA-003 单跑
 python scripts/失效诊断.py <项目根> --layers 层级.json        # 六类失效模式：命中 / 未命中 / 不可测

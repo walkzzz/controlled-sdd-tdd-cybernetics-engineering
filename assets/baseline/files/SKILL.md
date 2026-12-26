@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.39.0
+  version: 1.40.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.39.0
+version: 1.40.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -368,6 +368,18 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations, inacti
 | `superseded` | 不是本档最后一条（已被同档后一次调整取代） | 只进脚注，不评价——评价它等于建议退回一个已被否掉的结论 |
 
 已回滚的记录同样不再评价（`rolled-back`）。`review_adjustments()` 因此多返回 `inactive`，`巡检.py` 的 `tuneReview` 与周报行同步带上它。
+
+**诊断了必须有处置，否则人就会绕过诊断**。`not-in-effect` 的修法是 `调参.py --rebuild`（不是手改 JSON）：
+
+- 按日志把**本档最后一条**调整重新落成生效值，写 `byRisk[本档]`，其余档原样保留。
+- **保留原 `changedAt`**。把时间改成现在会顺手重置 14 天冷却、把复核窗口整体后移——等于借「重建」偷偷给自己续一次观察期，这正是本脚本要防的动作。
+- 已一致 → `nothing-to-rebuild` 退 0；本档无记录 → `no-records` 退 2；记录里没有本档认得的阈值 → `record-unusable` 退 2；状态文件读不懂 → `state-corrupt` 退 3。**没有一种情况会「顺手报重建成功」**。
+- 重建本身追加一条 `status=rebuild` 的日志，但它是**元事件**：不参与「最后一条调整」的判定，也不算一次新调整（复核里显示为 `re-materialized` 脚注）。
+
+**链条上的洞不在单条调整里**：前一条还没等到 14 天复核就被下一次盖掉，就是「调了又调、一次没验」。判据取「距下一次调整的天数」与「被取代前已有的观测周数」，任一不足即 `unreviewed-chain`，顶层状态 `chain-unverified`（退 0，不走紧急通道）：
+
+- 巡检进偏差「调整链未验证」，文案给出可做的动作（写进复盘、别再往上叠）。
+- 定级里 `thresholdDiscipline.unreviewedChain` 只点名、**不拦升档**——那两次调整已经发生，补不回来；拿历史事实永久卡住升级，只会逼人把日志删掉。但静默吞掉更坏：它会让下一个 M4 又是一份自己发的。
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 

@@ -2170,16 +2170,101 @@ def test_tune_thresholds():
                                                           encoding='utf-8', newline='\n')
         _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b", "thresholds": C4,
                                              "before": A4, "changedAt": "2026-11-20T00:00:00Z"})
-        _post(p, [("2026-11-28T00:00:00Z", "2026-W48", 0.78),
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.70),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.71),
+                  ("2026-11-28T00:00:00Z", "2026-W48", 0.78),
                   ("2026-12-05T00:00:00Z", "2026-W49", 0.78)])
         r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
         o = json.loads(r['stdout'])
         sts = [x['status'] for x in o['reviews']]
-    rec('ADJ-014', '调参复核', '旧记录被同档后一次调整取代 -> superseded，不误判为状态丢失',
+    rec('ADJ-014', '调参复核', '旧记录被同档后一次调整取代（窗口够、有观测）-> superseded，不误判为状态丢失',
         r['exit_code'] == 0 and sts == ['superseded', 'effective']
-        and o['inactive'] == [],
+        and o['inactive'] == [] and o['unreviewedChain'] == [],
         {'exit': r['exit_code'], 'statuses': sts, 'top': o.get('status')},
         expected='superseded / effective / exit 0', actual=str(sts))
+
+
+    # ADJ-015..017：诊断了要有修法（v1.40.0）。1.39.0 能判出 not-in-effect，却只能手改 JSON 去修，
+    # 而手改等于状态与日志各说一套、还没人知道改过；另一类洞在链条上：前一条没等到 14 天复核
+    # 就被下一次盖掉——「调了又调、一次没验」，报告里完全看不见。
+    def _slot_state(mc, p, risk):
+        mc.load_threshold_overrides(p, risk)
+        return mc.active_thresholds(risk)
+
+    # ADJ-015：--rebuild 按日志重建生效值，且**保留原 changedAt**（不偷续冷却期）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "financial",
+                                             "byRisk": {"financial": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        r0 = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o0 = json.loads(r0['stdout'])
+        r1 = run(f'{PY} {q(tune)} {q(p)} --rebuild --risk b2b --json')
+        o1 = json.loads(r1['stdout'])
+        tf = json.loads((p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8'))
+        r2 = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o2 = json.loads(r2['stdout'])
+        c_now = _slot_state(_load_script('度量.py'), p, 'b2b')['c']
+    rec('ADJ-015', '调参·重建', 'not-in-effect 后 --rebuild 按日志重建生效值，保留原时间线，复核转有效',
+        o0['status'] == 'not-in-effect' and o1['status'] == 'rebuilt'
+        and o1['changedAt'] == '2026-11-01T00:00:00Z' and c_now == 0.75
+        and (tf.get('byRisk') or {}).get('b2b', {}).get('changedAt') == '2026-11-01T00:00:00Z'
+        and 'financial' in (tf.get('byRisk') or {})
+        and o2['status'] == 'effective' and r1['exit_code'] == 0,
+        {'before': o0.get('status'), 'rebuild': o1.get('status'), 'after': o2.get('status'),
+         'c': c_now, 'slots': sorted((tf.get('byRisk') or {}).keys())},
+        expected='not-in-effect -> rebuilt(c=0.75, 时间不变) -> effective',
+        actual='%s -> %s -> %s' % (o0.get('status'), o1.get('status'), o2.get('status')))
+
+    # ADJ-016：重建要说「不必重建」时说出口；没有记录则退 2（不是「重建成功」）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)                    # 日志与生效值一致
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        r1 = run(f'{PY} {q(tune)} {q(p)} --rebuild --risk b2b --json')
+        o1 = json.loads(r1['stdout'])
+    with tempfile.TemporaryDirectory() as d2:
+        p2 = Path(d2)
+        (p2 / '.csiv').mkdir(parents=True, exist_ok=True)
+        r2 = run(f'{PY} {q(tune)} {q(p2)} --rebuild --risk b2b --json')
+        o2 = json.loads(r2['stdout'])
+    rec('ADJ-016', '调参·重建', '已一致时判 nothing-to-rebuild 退 0；无记录判 no-records 退 2（不虚报重建成功）',
+        o1['status'] == 'nothing-to-rebuild' and r1['exit_code'] == 0
+        and o2['status'] == 'no-records' and r2['exit_code'] == 2,
+        {'same': o1.get('status'), 'none': o2.get('status')},
+        expected='nothing-to-rebuild/0 + no-records/2',
+        actual='%s/%s' % (o1.get('status'), o2.get('status')))
+
+    # ADJ-017：前一条没等到 14 天复核就被取代 -> unreviewed-chain（链未验证），不是 superseded
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        C4 = {"c": 0.70, "e": 0.12, "tfb": 18.0, "f": 0.03}
+        lines = [json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                             "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z",
+                             "basis": "夹具"}, ensure_ascii=False),
+                 json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": A4,
+                             "thresholds": C4, "changedAt": "2026-11-04T00:00:00Z",
+                             "basis": "夹具"}, ensure_ascii=False)]
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text("\n".join(lines) + "\n",
+                                                          encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b", "thresholds": C4,
+                                             "before": A4, "changedAt": "2026-11-04T00:00:00Z"})
+        _post(p, [("2026-11-12T00:00:00Z", "2026-W46", 0.74),
+                  ("2026-11-19T00:00:00Z", "2026-W47", 0.74)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        sts = [x['status'] for x in o['reviews']]
+    rec('ADJ-017', '调参复核', '3 天就被下一次取代 -> unreviewed-chain（调了又调、一次没验），退 0 但要点名',
+        sts == ['unreviewed-chain', 'marginal'] and o['status'] == 'chain-unverified'
+        and o['unreviewedChain'] == ['2026-11-01T00:00:00Z'] and r['exit_code'] == 0,
+        {'statuses': sts, 'top': o.get('status'), 'chain': o.get('unreviewedChain')},
+        expected='unreviewed-chain / marginal / chain-unverified / exit 0',
+        actual='%s %s' % (sts, o.get('status')))
 
 
 def test_patrol_tune_review():
@@ -2294,6 +2379,37 @@ def test_patrol_tune_review():
         actual=str(tr.get('status')))
 
 
+    # TNR-006：链未验证要进偏差（否则「调了又调、一次没验」只在 --review 里可见，而没人跑它）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        C4 = {"c": 0.70, "e": 0.12, "tfb": 18.0, "f": 0.03}
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text("\n".join([
+            json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                        "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具"},
+                       ensure_ascii=False),
+            json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": A4,
+                        "thresholds": C4, "changedAt": "2026-11-04T00:00:00Z", "basis": "夹具"},
+                       ensure_ascii=False)]) + "\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b", "thresholds": C4,
+                                             "before": A4, "changedAt": "2026-11-04T00:00:00Z"})
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-12T00:00:00Z", "week": "2026-W46", "H": 0.20, "band": "healthy",
+             "c": 0.74, "e": 0.05, "tfb": 8.0, "f": 0.01},
+            {"at": "2026-11-19T00:00:00Z", "week": "2026-W47", "H": 0.20, "band": "healthy",
+             "c": 0.74, "e": 0.05, "tfb": 8.0, "f": 0.01}]})
+        r = pt.inspect(p, 'b2b')
+        items = [f['item'] for f in r['findings']]
+        tr = r.get('tuneReview') or {}
+        md = pt.render(r)
+    rec('TNR-006', '巡检·调参复核', '复核窗口没开就被取代 -> 进偏差「调整链未验证」，周报点名',
+        '调整链未验证' in items and tr.get('status') == 'chain-unverified'
+        and tr.get('unreviewedChain') == ['2026-11-01T00:00:00Z'] and '链未验证' in md,
+        {'items': items, 'status': tr.get('status')},
+        expected='findings 含「调整链未验证」/ chain-unverified / 周报点名',
+        actual=str(tr.get('status')))
+
+
 def test_maturity_threshold_discipline():
     """TMD-001..004：M4「按逃逸率调阈值」要证据，不是「调过阈值」。
 
@@ -2401,6 +2517,27 @@ def test_maturity_threshold_discipline():
         {'status': disc.get('status'), 'notInEffect': disc.get('notInEffect'),
          'blocked': a.get('upgradeBlocked')},
         expected='pending-action / notInEffect=1 / blocked',
+        actual=str(disc.get('status')))
+
+
+    # TMD-006：链条洞是历史事实，补不回来 -> 不拦升档，但必须出现在 note 里（静默吞掉=又一份自己发的 M4）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        C4 = {"c": 0.72, "e": 0.12, "tfb": 18.0, "f": 0.03}
+        _mk(p, [{"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                 "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"},
+                {"schema": 1, "status": "relax", "risk": "b2b", "before": A4,
+                 "thresholds": C4, "changedAt": "2026-11-04T00:00:00Z", "basis": "连续两周上升"}],
+            post=[("2026-11-12T00:00:00Z", "2026-W46", 0.76),
+                  ("2026-11-19T00:00:00Z", "2026-W47", 0.76)])
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-006', '成熟度·阈值纪律', '链未验证只点名不拦升档（历史事实补不回来），但 note 必须写出次数',
+        disc.get('status') == 'ok' and disc.get('unreviewedChain') == 1
+        and '链未验证' in (disc.get('note') or '') and a.get('upgradeBlocked') is False,
+        {'status': disc.get('status'), 'chain': disc.get('unreviewedChain'),
+         'note': (disc.get('note') or '')[:60]},
+        expected="ok / unreviewedChain=1 / note 含「链未验证」/ 不拦",
         actual=str(disc.get('status')))
 
 

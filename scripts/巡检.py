@@ -465,9 +465,20 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
         elif rv.get("status") == "not-in-effect":
             findings.append({"item": "阈值调整未生效",
                              "detail": "%s 那次调整在日志里有、在生效值里没有（当前生效来自 %s）："
-                                       "调整被覆盖或状态文件被改，先重建再谈「调过阈值」"
+                                       "`调参.py --rebuild` 按日志重建生效值（保留原时间线），别手改 JSON"
                                        % (rv.get("changedAt"), rv.get("activeChangedAt") or "无任何生效槽"),
                              "basis": "控制律③：记录与生效状态必须一致（纸面调整不算调整）"})
+        elif rv.get("status") == "unreviewed-chain":
+            findings.append({"item": "调整链未验证",
+                             "detail": "%s 那次调整距下一次只隔 %s 天、其间 %d 周观测就被取代："
+                                       "14 天复核窗口都没打开，这条从未被验证（调了又调=全靠感觉）；"
+                                       "下次动阈值前先把它写进复盘，别再往上叠"
+                                       % (rv.get("changedAt"), rv.get("gapDays"),
+                                          rv.get("postWeeksBefore") or 0),
+                             "basis": "控制律③：每次调整都要有两周后的实测结论"})
+        elif rv.get("status") == "re-materialized":
+            history_note.append("阈值调整 %s 是重建记录（按日志重新落成生效值），不算新调整"
+                                % rv.get("changedAt"))
         elif rv.get("status") == "superseded":
             history_note.append("阈值调整 %s 已被同档 %s 取代：不评价（评价它等于建议退回旧结论）"
                                 % (rv.get("changedAt"), rv.get("supersededBy")))
@@ -524,7 +535,8 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                        for rv in (tune.get("reviews") or [])],
                            "rollbackCandidates": tune.get("rollbackCandidates") or [],
                            "escalations": tune.get("escalations") or [],
-                           "inactive": tune.get("inactive") or []},
+                           "inactive": tune.get("inactive") or [],
+                           "unreviewedChain": tune.get("unreviewedChain") or []},
             "laws": laws, "quarantine": quar, "mutation": mutation,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
@@ -566,6 +578,7 @@ def render(r: Dict[str, Any]) -> str:
                "rollback-needed": "**有放宽无效的调整，需回滚**",
                "escalate": "**有收紧无效的调整，需停线/升级**",
                "not-in-effect": "**日志里的调整没在生效（状态丢失），需重建**",
+               "chain-unverified": "**有调整在复核窗口打开前就被取代（链未验证）**",
                "insufficient-post": "调整后观测不足两周，暂不评价",
                "not-due": "调整未满两周，复核未到期",
                "no-adjustments": "从未调整过阈值（按档位起点判）",

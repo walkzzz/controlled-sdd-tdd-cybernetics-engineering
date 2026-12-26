@@ -22,6 +22,11 @@
 ② 冷却期若不分档，项目从内部工具升到金融档那天，最该立即收紧的动作会被上一档的调整冻住两周。
 所以写入只改本档那格，冷却期只看本档上次调整；复核时若发现「日志说调过、生效值不是它」，
 判 `not-in-effect`（退 3）——记录与生效状态的分歧，正是本 Skill 最该抓的东西，不该自己制造。
+修法是 `--rebuild`（不是手改 JSON）：按日志把本档最后一条调整重新落成生效值，且**保留原时间线**——
+把 `changedAt` 改成现在会顺手重置冷却期、把复核窗口整体后移，等于借「重建」偷偷续一次观察期。
+
+还有一类漏洞不在单条调整上，而在链条上：**前一条还没等到 14 天复核就被下一次盖掉**。
+这时判 `unreviewed-chain`（`chain-unverified`）——「调了又调、一次没验」，报告里必须点名。
 
 调整本身也是干预，所以还要有**后半段**（v1.35.0 `--review`）：调完两周后用实测值评价这次调整
 有没有用，并给出「保留 / 回滚 / 升级」三种结论——只调不评，等于开环发射器：
@@ -37,7 +42,8 @@
     python3 scripts/调参.py <项目根> [--risk b2b] [--json]      # 只看建议，不写盘
     python3 scripts/调参.py <项目根> --risk b2b --apply        # 落盘（受 cooldown 约束）
     python3 scripts/调参.py <项目根> --review [--rollback]     # 评价历史调整；--rollback 撤销放宽无效那次
-退出码：0 有建议（hold 也算）/ 全部调整有效；3 cooldown 拒绝落盘、需回滚或需升级；2 参数/项目错误或样本不足。
+    python3 scripts/调参.py <项目根> --rebuild                 # 判了 not-in-effect 之后的修法：按日志重建生效值
+退出码：0 有建议（hold 也算）/ 全部调整有效；3 cooldown 拒绝落盘、需回滚/升级/重建；2 参数/项目错误或样本不足。
 """
 from __future__ import annotations
 
@@ -308,7 +314,7 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
                       if a.get("status") == "rollback" and a.get("rolledBackAdjustment")}
     latest_by_risk: Dict[str, Any] = {}
     for a in log:
-        if a.get("_corrupt") or a.get("status") == "rollback":
+        if a.get("_corrupt") or a.get("status") in ("rollback", "rebuild"):
             continue
         latest_by_risk[str(a.get("risk") or "")] = a.get("changedAt")
     reviews: List[Dict[str, Any]] = []
@@ -320,6 +326,10 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
         if adj.get("status") == "rollback":
             reviews.append({"status": "rolled-back", "changedAt": adj.get("changedAt"),
                             "note": "这条是回滚记录，不再评价"})
+            continue
+        if adj.get("status") == "rebuild":
+            reviews.append({"status": "re-materialized", "changedAt": adj.get("changedAt"),
+                            "note": "这条是重建记录（把日志里的调整重新落成生效值），不是新调整，不评价"})
             continue
         rec_risk = str(adj.get("risk") or "")
         if risk and rec_risk and rec_risk != risk:
@@ -334,8 +344,22 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
             continue
         latest = latest_by_risk.get(rec_risk)
         if latest and latest != adj.get("changedAt"):
+            # 「被取代」有两种，必须分开：等到 14 天窗口再被取代（复核过了，只是结论被推翻），
+            # 与「窗口还没打开就被下一次盖掉」（这条调整从未被验证——调了又调，全靠感觉）。
+            t_a, t_b = _parse_at(adj.get("changedAt")), _parse_at(latest)
+            gap = round((t_b - t_a).total_seconds() / 86400.0, 2) if (t_a and t_b) else None
+            post_n = len([h for h in hist if t_a and (_parse_at(h.get("at")) or t_a) > t_a
+                          and (t_b is None or (_parse_at(h.get("at")) or t_b) <= t_b)])
+            unverified = (gap is not None and gap < REVIEW_AFTER_DAYS) or post_n < POST_MIN_WEEKS
+            if unverified:
+                reviews.append({"status": "unreviewed-chain", "changedAt": adj.get("changedAt"),
+                                "supersededBy": latest, "gapDays": gap, "postWeeksBefore": post_n,
+                                "note": "距下一次调整只隔 %s 天、其间只有 %d 周观测就被取代："
+                                        "14 天复核窗口都没打开，这条调整从未被验证"
+                                        % (gap, post_n)})
+                continue
             reviews.append({"status": "superseded", "changedAt": adj.get("changedAt"),
-                            "supersededBy": latest,
+                            "supersededBy": latest, "gapDays": gap,
                             "note": "已被同档 %s 的调整取代：评价它等于建议退回一个已被否掉的结论"
                                     % latest})
             continue
@@ -429,6 +453,7 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
 
     need = [r for r in reviews if r["status"] in ("rollback-needed", "escalate")]
     inactive = [r for r in reviews if r["status"] == "not-in-effect"]
+    chain = [r for r in reviews if r["status"] == "unreviewed-chain"]
     short = [r for r in reviews if r["status"] == "insufficient-post"]
     if need:
         status = "rollback-needed" if any(r["status"] == "rollback-needed" for r in need) else "escalate"
@@ -440,6 +465,8 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
         status = "partial"
     elif all(r["status"] == "risk-mismatch" for r in reviews):
         status = "risk-mismatch"
+    elif chain:
+        status = "chain-unverified"
     elif any(r["status"] == "marginal" for r in reviews):
         status = "marginal"
     elif any(r["status"] == "effective" for r in reviews):
@@ -449,7 +476,8 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
     return {"status": status, "reviews": reviews,
             "rollbackCandidates": [r["changedAt"] for r in reviews if r["status"] == "rollback-needed"],
             "escalations": [r["changedAt"] for r in reviews if r["status"] == "escalate"],
-            "inactive": [r["changedAt"] for r in inactive]}
+            "inactive": [r["changedAt"] for r in inactive],
+            "unreviewedChain": [r["changedAt"] for r in chain]}
 
 
 def rollback(project: Path, review: Dict[str, Any], note: str = "") -> Dict[str, Any]:
@@ -485,6 +513,57 @@ def rollback(project: Path, review: Dict[str, Any], note: str = "") -> Dict[str,
     _append_log(project, rec)
     return {"status": "rolled-back", "path": str(csiv / "thresholds.json"),
             "thresholds": new_th, "rolledBackAdjustment": target["changedAt"]}
+
+
+def rebuild(project: Path, risk: str, note: str = "") -> Dict[str, Any]:
+    """把本档最后一条调整**重新落成生效值**——`not-in-effect` 的唯一合法修法。
+
+    为什么不能手改 JSON：手改等于让状态与日志各说一套，而没人知道改过——下次复核还是判不一致，
+    于是这条偏差从此变成「大家都知道它红、都知道是手改的」的一行噪声。
+    为什么保留原 `changedAt`：调整发生在那一刻。把时间改成现在会顺手重置 14 天冷却、
+    并把复核窗口整体后移，等于用「重建」给自己续一次观察期——这正是本脚本要防的动作。
+    """
+    log = _read_log(project)
+    recs = [a for a in log if not a.get("_corrupt") and a.get("status") not in ("rollback", "rebuild")
+            and str(a.get("risk") or "") == risk]
+    if not recs:
+        return {"status": "no-records", "risk": risk,
+                "note": "本档没有任何调整记录：没有可重建的东西（不是「重建成功」）"}
+    src = recs[-1]
+    want = src.get("thresholds") if isinstance(src.get("thresholds"), dict) else {}
+    me = _load("度量.py")
+    valid = {k: float(v) for k, v in want.items()
+             if k in me.THRESHOLDS[risk] and isinstance(v, (int, float))}
+    if not valid:
+        return {"status": "record-unusable", "changedAt": src.get("changedAt"),
+                "note": "这条记录里没有本档认得的阈值：重建出来的东西会比没有更坏，先修记录"}
+    doc, err = _read_state(project)
+    if err:
+        return {"status": "state-corrupt", "reason": err,
+                "note": "状态文件读不懂就绝不覆盖：先修好或移走 .csiv/thresholds.json（上一版在 .bak）"}
+    slot = me.threshold_slot(doc, risk)
+    got = (slot or {}).get("thresholds") if isinstance((slot or {}).get("thresholds"), dict) else {}
+    if got and all(k in got and abs(float(got[k]) - v) <= 1e-9 for k, v in valid.items()):
+        return {"status": "nothing-to-rebuild", "changedAt": src.get("changedAt"),
+                "note": "生效值已经是这条调整：不需要重建"}
+    payload = {"risk": risk, "thresholds": valid,
+               "before": src.get("before") if isinstance(src.get("before"), dict) else {},
+               "changedAt": src.get("changedAt"),
+               "basis": src.get("basis") or "重建 %s 的生效值（原调整没有落成生效槽）"
+                                             % src.get("changedAt"),
+               "status": "rebuild", "appliedBy": "scripts/调参.py"}
+    wr = _write_state(project, risk, payload)
+    if wr["status"] != "written":
+        return wr
+    _append_log(project, {"schema": 1, "status": "rebuild", "risk": risk,
+                          "before": payload["before"], "thresholds": valid,
+                          "changedAt": src.get("changedAt"), "basis": payload["basis"],
+                          "note": note,
+                          "rebuiltAt": _now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "appliedBy": "scripts/调参.py"})
+    return {"status": "rebuilt", "changedAt": src.get("changedAt"), "risk": risk,
+            "thresholds": valid, "path": wr["path"], "preserved": wr["preserved"],
+            "note": "生效值已按日志重建；时间线保持原样（没有偷续冷却期）"}
 
 
 def apply_proposal(project: Path, prop: Dict[str, Any], note: str = "") -> Dict[str, Any]:
@@ -538,6 +617,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--apply", action="store_true", help="落盘（受 14 天冷却约束）")
     ap.add_argument("--review", action="store_true", help="评价历史调整（保留/回滚/升级）")
     ap.add_argument("--rollback", action="store_true", help="撤销判为「放宽无效」的那次调整")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="把本档最后一条调整重新落成生效值（not-in-effect 的修法，保留原时间线）")
     ap.add_argument("--note", default="", help="本次调整的人话说明")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -546,6 +627,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project},
                          ensure_ascii=False))
         return 2
+    if args.rebuild:
+        rb = rebuild(project, args.risk, args.note)
+        print(json.dumps(rb, ensure_ascii=False, indent=None if args.json else 2))
+        if rb["status"] in ("state-corrupt",):
+            return 3
+        if rb["status"] in ("no-records", "record-unusable"):
+            return 2
+        return 0
     if args.review or args.rollback:
         rev = review_adjustments(project, risk=args.risk)
         if args.rollback:

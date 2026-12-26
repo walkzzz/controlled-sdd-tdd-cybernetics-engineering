@@ -738,6 +738,23 @@
         "TNR-005",
         "TMD-005"
       ]
+    },
+    {
+      "id": "TUNEFIX",
+      "kind": "治理",
+      "title": "诊断之后要有处置：not-in-effect 用 --rebuild 按日志重建（保留原时间线，不偷续冷却期）；前一条没等到复核窗口就被取代判 unreviewed-chain（调了又调、一次没验），巡检进偏差、定级只点名不拦",
+      "impl": [
+        "scripts/调参.py",
+        "scripts/巡检.py",
+        "scripts/成熟度.py"
+      ],
+      "cases": [
+        "ADJ-015",
+        "ADJ-016",
+        "ADJ-017",
+        "TNR-006",
+        "TMD-006"
+      ]
     }
   ]
 }

@@ -220,7 +220,9 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
     # 已回滚 / 已被同档后一次调整取代的记录不算「现役调整」：数进分母会让「都复核过」永远不成立，
     # 而它们其实已经被处理掉了（处理掉不等于没处理）。
     by_at = {r.get("changedAt"): r.get("status") for r in (rev.get("reviews") or [])}
-    real = [a for a in real if by_at.get(a.get("changedAt")) not in ("superseded", "rolled-back")]
+    real = [a for a in real if by_at.get(a.get("changedAt")) not in
+            ("superseded", "rolled-back", "unreviewed-chain", "re-materialized")]
+    chain = [r for r in (rev.get("reviews") or []) if r.get("status") == "unreviewed-chain"]
     if not real:
         return out
     without = [a for a in real if not str(a.get("basis") or "").strip()]
@@ -256,9 +258,17 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         status = "unreviewed"
         note = "%d 次调整尚未复核" % len(real)
 
+    if chain:
+        # 链条漏洞是历史事实，补不回来（那两次调整已经发生）；所以不拦升档，但绝不能不出现在报告里——
+        # 一条「链未验证」被静默吞掉，下一个 M4 就又是自己给自己发的。
+        note_chain = "；另有 %d 次调整在复核窗口打开前就被取代（链未验证，补不回来但别再叠）" % len(chain)
+    else:
+        note_chain = ""
+    note += note_chain
+
     return {"status": status, "adjusted": len(real), "reviewed": len(done),
             "unreviewed": len(waiting), "withoutBasis": len(without),
-            "notInEffect": len(inactive),
+            "notInEffect": len(inactive), "unreviewedChain": len(chain),
             "pendingAction": [r.get("changedAt") for r in pending + inactive], "note": note}
 
 
