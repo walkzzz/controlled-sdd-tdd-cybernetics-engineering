@@ -357,6 +357,22 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
     if hv.get("caliberDrift"):
         history_note.append("%d 条历史的归一化标尺与当前 SCALE 不同（口径变更）"
                             % len(hv["caliberDrift"]))
+    # 结构层（H vs band、周号重复、at 倒序）：判红的进偏差，仅提示的进脚注。
+    st = hv.get("structure") or {}
+    if st.get("bandMismatch"):
+        findings.append({"item": "历史档位与 H 不符",
+                         "detail": "、".join("%s H=%s 记录 %s 应为 %s" % (
+                             (x.get("week") or x.get("at")), x.get("H"), x.get("band"),
+                             x.get("expectedBand")) for x in st["bandMismatch"][:3]),
+                         "basis": "A1 可观测才可控 / 改 H 必须重算档位"})
+    if st.get("duplicateWeeks"):
+        findings.append({"item": "历史周号重复记账",
+                         "detail": "、".join("%s 记了 %d 次" % (x["week"], x["count"])
+                                            for x in st["duplicateWeeks"][:3]),
+                         "basis": "趋势判据（连续两周）依赖一周一条"})
+    if st.get("orderIssues"):
+        history_note.append("%d 处 at 倒序（latest 未必是最新周，门禁读的可能是旧条目）"
+                            % len(st["orderIssues"]))
 
     cad = outer_cadence(doc)
     if cad["days"] is not None:

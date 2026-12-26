@@ -1821,6 +1821,59 @@ def test_history_verify():
             expected='verified=1 / weightDrift 非空 / mismatched 空',
             actual=str(vh4['weightDrift']))
 
+        # VER-005：改 H 没重算 band（0.05 仍写 watch）——复算对得上是不够的，档位骗得过报告
+        doc3 = {"schema": 1, "history": [
+            {"at": "2026-12-03T00:00:00Z", "week": "2026-W49", "H": 0.31, "band": "healthy"},
+            {"at": "2026-12-10T00:00:00Z", "week": "2026-W50", "H": 0.05, "band": "watch"}]}
+        _wj(proj / '.csiv' / 'metrics.json', doc3)
+        vh5 = me.verify_history_structure(proj)
+        rc5 = run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(proj)} --verify-history')
+        rec('VER-005', '可复算', 'H 与 band 不符被抓：档位写 watch、按阈值应为 alert，退出 3',
+            vh5['status'] == 'mismatch' and len(vh5['bandMismatch']) == 1
+            and vh5['bandMismatch'][0]['expectedBand'] == 'alert'
+            and rc5['exit_code'] == 3,
+            {'status': vh5['status'], 'band': vh5['bandMismatch'],
+             'exit': rc5['exit_code']},
+            expected='bandMismatch=1 / expectedBand=alert / exit 3',
+            actual='%s exit=%s' % (vh5['status'], rc5['exit_code']))
+
+        # VER-006：同一周记两条 → 趋势会把同一周数两遍（「连续两周上升」类判据直接失真）
+        doc4 = {"schema": 1, "history": [
+            {"at": "2026-12-10T00:00:00Z", "week": "2026-W50", "H": 0.31, "band": "healthy"},
+            {"at": "2026-12-17T00:00:00Z", "week": "2026-W50", "H": 0.19, "band": "healthy"}]}
+        _wj(proj / '.csiv' / 'metrics.json', doc4)
+        vh6 = me.verify_history_structure(proj)
+        rc6 = run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(proj)} --verify-history')
+        rec('VER-006', '可复算', '周号重复记账被抓（duplicateWeeks），退出 3',
+            vh6['status'] == 'mismatch' and vh6['duplicateWeeks'] == [{'week': '2026-W50', 'count': 2}]
+            and rc6['exit_code'] == 3,
+            {'duplicateWeeks': vh6['duplicateWeeks'], 'exit': rc6['exit_code']},
+            expected='duplicateWeeks=[2026-W50 x2] / exit 3',
+            actual=str(vh6['duplicateWeeks']))
+
+        # VER-007：只倒序（合并两份历史）→ 提示不判红：latest 未必最新，但这是正常操作
+        # 用真实写入的条目（带 evidence）再倒序，避免「没有证据」把结论串成 partial。
+        with tempfile.TemporaryDirectory() as d7:
+            p7 = Path(d7)
+            _wj(p7 / '.csiv' / 'issues.json', {"issues": []})
+            _write(p7, '2026-W50')
+            _write(p7, '2026-W51')
+            doc5 = json.loads((p7 / '.csiv' / 'metrics.json').read_text(encoding='utf-8'))
+            doc5['history'] = list(reversed(doc5['history']))
+            # at 由写入时刻决定，两次写入可能落在同一秒（相等不算倒序），这里显式给成递减
+            doc5['history'][0]['at'] = '2026-12-17T00:00:00Z'
+            doc5['history'][1]['at'] = '2026-12-10T00:00:00Z'
+            _wj(p7 / '.csiv' / 'metrics.json', doc5)
+            vh7 = me.verify_history_structure(p7)
+            rc7 = run(f'{PY} {q(SKILL / "scripts" / "度量.py")} {q(p7)} --verify-history')
+        rec('VER-007', '可复算', 'at 倒序只提示（warn）且退出 0：别把合并历史判成篡改',
+            vh7['status'] == 'warn' and len(vh7['orderIssues']) == 1
+            and rc7['exit_code'] == 0 and '"status": "warn"' in rc7['stdout'],
+            {'status': vh7['status'], 'orderIssues': len(vh7['orderIssues']),
+             'exit': rc7['exit_code'], 'stdout': rc7['stdout'][:160]},
+            expected='warn / orderIssues=1 / exit 0',
+            actual='%s exit=%s' % (vh7['status'], rc7['exit_code']))
+
 
 def test_maturity_gate_fit():
     """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。

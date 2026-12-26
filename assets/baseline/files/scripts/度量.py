@@ -868,6 +868,62 @@ def verify_history(project: Path) -> Dict[str, Any]:
             "note": note}
 
 
+def verify_history_structure(project: Path) -> Dict[str, Any]:
+    """历史表的**结构**自洽：H 与 band 是否一致、周号有没有重复、at 是否单调。
+
+    为什么单独一层：`verify_history` 只验「H 是不是按证据算出来的」，验不到三件更隐蔽的事——
+    H 和 band 是两条独立字段，改了 H 不重算 band，报告就仍显示「观察」而实际已跌破预警；
+    同一周记两条，趋势图会把同一个数字数两遍（自迭代把它读成「连续两周上升」还会放阈值）；
+    `at` 乱序则「最近一条」不再是最近（`latest` 取末条，门禁读的就是它）。
+
+    判红与提示分开，理由和 weightDrift 一样：**能自动判定的错**与**需要人解释的异常**不能混。
+      - `bandMismatch`：按当前阈值 H 该属哪档、记录写的哪档，不符即错（政策没变就只能是手改）。
+      - `duplicateWeeks`：同一 week 出现 >1 条，判错——重复记账会让「连续两周」类判据失真。
+      - `orderIssues`：`at` 不减反增的相邻对，只做提示（合并两个历史文件属正常操作，
+        但必须让人知道 `latest` 可能不是最新的）。
+    """
+    doc = load_history(project)
+    hist = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
+    measured = [h for h in hist if isinstance(h.get("H"), (int, float))]
+    if not measured:
+        return {"status": "no-history", "bandMismatch": [], "duplicateWeeks": [],
+                "orderIssues": [], "note": "没有可判结构的历史条目"}
+
+    band_mismatch, order_issues = [], []
+    seen_week: Dict[str, int] = {}
+    dup: List[Dict[str, Any]] = []
+    prev_at = None
+    for e in measured:
+        h, band = float(e["H"]), e.get("band")
+        want = "healthy" if h >= BAND_HEALTHY else ("watch" if h >= BAND_WATCH else "alert")
+        if band and str(band) != want:
+            band_mismatch.append({"at": e.get("at"), "week": e.get("week"), "H": round(h, 4),
+                                  "band": band, "expectedBand": want})
+        wk = e.get("week")
+        if wk:
+            seen_week[str(wk)] = seen_week.get(str(wk), 0) + 1
+            if seen_week[str(wk)] == 2:
+                dup.append({"week": str(wk), "count": 2})
+            elif seen_week[str(wk)] > 2:
+                dup[-1]["count"] = seen_week[str(wk)]
+        at = e.get("at")
+        if isinstance(at, str) and isinstance(prev_at, str) and at < prev_at:
+            order_issues.append({"at": at, "after": prev_at})
+        if isinstance(at, str):
+            prev_at = at
+
+    status = "mismatch" if (band_mismatch or dup) else ("warn" if order_issues else "ok")
+    notes = []
+    if band_mismatch:
+        notes.append("%d 条 H 与 band 不符（改 H 没重算档位：报告会显示得比实际好）" % len(band_mismatch))
+    if dup:
+        notes.append("%d 个周号重复记账（趋势会把同一周数两遍）" % len(dup))
+    if order_issues:
+        notes.append("%d 处 at 倒序（latest 不再是最新，门禁读到的可能不是最后一周）" % len(order_issues))
+    return {"status": status, "bandMismatch": band_mismatch, "duplicateWeeks": dup,
+            "orderIssues": order_issues, "note": "；".join(notes) or "结构自洽"} 
+
+
 def build_evidence(m: Dict[str, Any]) -> Dict[str, Any]:
     """把一次测量的输入固化成可复算证据，随条目一起落盘。
 
@@ -1014,9 +1070,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         if args.verify_history and not args.input:
             vh = verify_history(project)
+            st = verify_history_structure(project)
+            # 两层分开报：`recalc` 判「H 是不是算出来的」，`structure` 判「表本身自不自洽」。
+            # 合成一个 status 会让「手改 H」和「周号重复」混成同一句话，修的人不知道从哪下手。
+            vh["structure"] = st
+            if st.get("status") == "mismatch":
+                vh["status"] = "mismatch"
+            elif st.get("status") == "warn" and vh["status"] == "ok":
+                vh["status"] = "warn"
             print(json.dumps(vh, ensure_ascii=False))
             # 「复算不过」和「没法复算」都不许算通过：一个是数与证据不符，一个是根本没证据。
-            return 0 if vh["status"] == "ok" else (2 if vh["status"] == "no-history" else 3)
+            # 只倒序（warn）退 0：合并历史文件本来就会乱序，提示到位即可，别把正常操作判成失败。
+            if vh["status"] in ("ok", "warn"):
+                return 0
+            return 2 if vh["status"] == "no-history" else 3
         if args.report and not args.input:
             text = week_report(project, args.risk)
             out = project / ".csiv" / "周报.md"

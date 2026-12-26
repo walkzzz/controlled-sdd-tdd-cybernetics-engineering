@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.32.0
+  version: 1.33.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.32.0
+version: 1.33.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -88,10 +88,11 @@ doctor 校验：python3/bash 可用、Skill 脚本与模板齐全、`state.json`
    人工追加的复盘结论（自我迭代决策、教训）写在脚本跑完之后，追加进**本次那份指纹存档**。
    曾经的 v1.11（按任务号落档、同名不同内容退 2）能拦残本，但把正常流程拦死了：
    `task_id` 缺省取项目名，同一项目第二次复盘必然内容不同，于是退 2。
-   **已知限制（v1.12，未修）**：人工节让滚动 ≠ 脚本 body，于是下一轮会把「上一轮 body + 人工节」
-   当成旧内容另存一份指纹副本——同一轮两份存档；老形态 `复盘报告-<任务号>.md` 在场时同样多一份
-   （实测：`out/scratch/r57/test_fingerprint.py`）。修法两处：补存前先比对老名同内容则跳过；
-   或人工节只进指纹存档、滚动留给脚本独占。修好前**不要**把人工节写进滚动。
+   **用法约定（v1.13，R58 实测）**：人工追加的复盘结论只写进**指纹存档**，滚动 `复盘报告.md`
+   留给脚本独占。这样下一轮补存算出的指纹与已存在的文件名相同，`if not exists` 天然跳过，不落第二份。
+   反过来——人工节也写进滚动——滚动内容就与脚本 body 不同，下一轮必然补存出第二个指纹文件
+   （实测：R99 变两份，`out/scratch/r57/test_fingerprint.py`）。老形态 `复盘报告-<任务号>.md`
+   在场时同样会多一份，补存前若要彻底防重，先按老名比对内容。
 3. **自我迭代**：复盘后运行 `python3 scripts/自我迭代.py <项目根> --skill <skill根>` 生成提案；
    带 `--apply` 时才会修改 Skill，且**必须重跑全套回归**，只有“失败数不增、通过数不减”才算收敛，否则自动撤销非文档类变更。
 4. **不收敛不声明完成**：若存在 blocker/major 且迭代未收敛，状态标记为 `retrospective=blocked`，
@@ -281,6 +282,14 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 3. **口径漂移**：用当前 `SCALE` 重新归一化 `evidence.values` 与记录值比（`caliberDrift`）；用当前 `W` 归一化后与记录权重比（`weightDrift`）。这两项是**变更提示，不是错误**：旧条目按记录权重仍能复算通过，只是跨条目比较要打标——否则「权重换了导致 H 整体抬升」会被误读成系统变好。
 
 `巡检.py` 已接入：`mismatch` 出「历史 H 与证据不符」、`partial` 出「历史不可复算」、`weightDrift` 出「权重表变更（趋势断代）」，三条都进周报「已识别的偏差」。
+
+**结构自洽（`verify_history_structure`，与复算分开报）**：复算只回答「H 是不是按证据算出来的」，验不到另外三件更隐蔽的事，所以输出里另挂 `structure`：
+
+1. **H 与 band 不符**（`bandMismatch`，判红）：H 和 band 是两个独立字段，改了 H 不重算档位，报告就仍显示「观察」而实际早已跌破预警；按当前阈值给出 `expectedBand`。
+2. **周号重复**（`duplicateWeeks`，判红）：同一 `week` 记两条，趋势会把同一个数字数两遍——「连续两周上升才允许放宽阈值」这类判据直接被伪造。校对回去是「一周一条」还是「日期字段写错」，人得自己看。
+3. **`at` 倒序**（`orderIssues`，只提示、**退 0**）：合并两份历史本来就会乱序，但必须让人知道 `latest` 未必是最新周（门禁读的正是末条）。判红会把正常操作判成篡改，所以它是 `status=warn` 而不是 `mismatch`。
+
+`--verify-history` 的退出码：`ok`/`warn` → 0；`mismatch`/`partial` → 3；`no-history` → 2。
 
 **门禁状态自愈（`度量门.py --repair-state`）**：门禁每次判决都会把 `gate_hits` 写回 `.csiv/state.json`，所以**门禁自己也是被治理对象**（定律 7 自指）。这里踩过一次自己挖的坑：v1.29 把「`state.json` 损坏」判成 `corrupt-state` 并退 3（方向对，闸门不许凭空消失），但当时的提示只有「修好或删掉」——而删掉重建成 `alarm` 等于偷偷把闸门调松。现在三条收尾：
 

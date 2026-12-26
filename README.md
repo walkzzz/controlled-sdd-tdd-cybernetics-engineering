@@ -55,7 +55,7 @@ python scripts/采集.py <项目根> --github-tfb --repo owner/name --write  # �
 python scripts/度量.py <项目根> --input 观测.json --derive-tfb # tfb 从 .csiv/采集-tfb.json 入 S(t)；样本<3 不进 H
 python scripts/隔离.py <项目根> --from .csiv/采集-flaky.json  # 定律 5：隔离候选（默认只读）；--apply 写盘、--check 超期退 3、--total 算隔离率
 python scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q"  # 定律 3 充分性：MS = killed/(killed+survived)，基线红拒答
-python scripts/度量.py <项目根> --verify-history    # L2 证据完整性：历史 H 按条目自带证据复算（手改=退3，无证据=未通过）
+python scripts/度量.py <项目根> --verify-history    # L2 证据完整性：H 按自带证据复算（手改=退3）+ 结构自洽（band 不符/周号重复=退3，倒序=warn）
 python scripts/度量门.py <项目根> --repair-state    # state.json 损坏时从 .bak 恢复（无备份则拒跑，不猜档位）
 python scripts/度量门.py <项目根> --review tp|fp --note "为什么"  # 给最近一次拦截做人工复核（喂命中率；同一条不许复核两次）
 python scripts/度量门.py <项目根> --effect          # 门禁有效性：命中率 ≥50% 且误报 ≤20% 才判可升档；样本<5 只报计数
