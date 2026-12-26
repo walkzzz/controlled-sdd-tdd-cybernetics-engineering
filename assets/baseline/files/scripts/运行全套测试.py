@@ -2664,6 +2664,111 @@ def test_patrol_tune_review():
         {'it1': it1, 'it2': it2, 'rec': rec1[:1], 'readonly_kept': before == after},
         expected='首周 not-in-effect + appended；次周 state-churn（drift）；纯读不写',
         actual='%s -> %s' % (it1, it2))
+def test_tune_suspects():
+    """CHU-001..003：「先查谁在写」必须给嫌疑人（v1.43.0）。
+
+    判出 state-churn 只说明「有别人在写」，把排查原样退回给人等于这一步没做完——
+    而这件事机器做得比人准：文件 mtime、最后一次改这个文件的提交、工作区还有没有未提交改动。
+    三条分别钉：有提交（点名提交与作者）、提交后又被改（指向手改/脚本）、不是仓库（明说取不到，不冒充没问题）。
+    """
+    tune = SKILL / 'scripts' / '调参.py'
+    pt = _load_script('巡检.py')
+    B4 = {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02}
+    A4 = {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025}
+
+    def _wj2(path, obj):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(obj, ensure_ascii=False, indent=1) + "\n",
+                        encoding='utf-8', newline='\n')
+
+    def _drift2(p, rows):
+        (p / '.csiv' / 'threshold-drift.jsonl').write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding='utf-8', newline='\n')
+
+    def _git(p, *args, check=True):
+        r = subprocess.run(["git", "-C", str(p)] + list(args), capture_output=True, text=True)
+        if check and r.returncode != 0:
+            raise RuntimeError(r.stderr or r.stdout)
+        return r
+
+    def _repo(p):
+        _git(p, "init", "-q")
+        _git(p, "config", "user.email", "ci@example.com")
+        _git(p, "config", "user.name", "流水线甲")
+
+    def _commit(p, msg):
+        _git(p, "add", "-A")
+        _git(p, "commit", "-q", "-m", msg)
+
+    def _churn_fixture(p):
+        """日志一条放宽 + 槽里是错值 + 台账里另一个错值 -> review 必判 state-churn。"""
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(json.dumps(
+            {"schema": 1, "status": "relax", "risk": "b2b", "before": B4, "thresholds": A4,
+             "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具"},
+            ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        _wj2(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                              "byRisk": {"b2b": {"thresholds": {"c": 0.85}}},
+                                              "thresholds": {"c": 0.85}})
+        _drift2(p, [{"at": "2026-12-18T00:00:00Z", "risk": "b2b",
+                     "changedAt": "2026-11-01T00:00:00Z", "activeChangedAt": None,
+                     "active": {"c": 0.78}, "recorded": A4, "diffDims": ["c"]}])
+
+    # CHU-001：有提交且工作区干净 -> 直接点名提交与作者
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _repo(p)
+        _churn_fixture(p)
+        _commit(p, "chore: 落一次阈值调整")
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        sp = (o['reviews'][0].get('suspects') or {})
+    rec('CHU-001', '调参·溯源', 'churn 给出嫌疑人：按 git 找到最后一次改动该文件的提交与作者',
+        o['status'] == 'state-churn' and sp.get('status') == 'ok'
+        and (sp.get('commit') or {}).get('author') == '流水线甲'
+        and len((sp.get('commit') or {}).get('sha') or '') >= 7 and sp.get('dirty') is False,
+        {'status': sp.get('status'), 'author': (sp.get('commit') or {}).get('author'),
+         'dirty': sp.get('dirty'), 'observed': len(sp.get('observed') or [])},
+        expected='ok / author=流水线甲 / dirty=False',
+        actual='%s %s' % (sp.get('status'), (sp.get('commit') or {}).get('author')))
+
+    # CHU-002：提交之后再被改动（未提交）-> 必须说「工作区还有未提交改动，最可能是手改或脚本」
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _repo(p)
+        _churn_fixture(p)
+        _commit(p, "chore: 落一次阈值调整")
+        _wj2(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "b2b",
+                                              "byRisk": {"b2b": {"thresholds": {"c": 0.82}}},
+                                              "thresholds": {"c": 0.82}})
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        sp = (o['reviews'][0].get('suspects') or {})
+        rr = pt.inspect(p, 'b2b', no_drift_record=True)
+        det = next((f['detail'] for f in rr['findings']
+                    if f['item'] == '阈值状态反复被改'), '')
+    rec('CHU-002', '调参·溯源', '提交之后又被改 -> dirty=true，巡检文案指向「手改或脚本在写」',
+        sp.get('dirty') is True and '未提交改动' in (sp.get('note') or '')
+        and '未提交改动' in det,
+        {'dirty': sp.get('dirty'), 'note': (sp.get('note') or '')[:40], 'detail': det[:60]},
+        expected='dirty=True / 文案含「未提交改动」',
+        actual='dirty=%s det=%s' % (sp.get('dirty'), bool(det)))
+
+    # CHU-003：不是 git 仓库 -> 取证失败要明说、别崩、别把「查不到」写成「没问题」
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _churn_fixture(p)
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        sp = (o['reviews'][0].get('suspects') or {})
+    rec('CHU-003', '调参·溯源', '非 git 仓库：churn 照判、取证标 unavailable 并给出 mtime，不崩不冒充',
+        r['exit_code'] == 3 and o['status'] == 'state-churn'
+        and sp.get('status') in ('unavailable', 'no-commit')
+        and bool(sp.get('note')) and bool(sp.get('mtime')),
+        {'exit': r['exit_code'], 'sp': sp.get('status'), 'note': (sp.get('note') or '')[:40]},
+        expected='state-churn/3 + unavailable/no-commit + mtime',
+        actual='%s %s' % (r['exit_code'], sp.get('status')))
 
 
 def test_maturity_threshold_discipline():
@@ -5065,6 +5170,7 @@ def main():
     test_gate_state()
     test_gate_effect()
     test_tune_thresholds()
+    test_tune_suspects()
     test_patrol_tune_review()
     test_structure_and_wiring()
     test_patrol()

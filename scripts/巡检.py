@@ -504,13 +504,24 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
             if "drift" in src:
                 how.append("被连着几周看到 %d 种不同的生效值（没人跑过 --rebuild，它自己变的）"
                            % (rv.get("observedValues") or 0))
+            sp = rv.get("suspects") or {}
+            if sp.get("commit"):
+                que = ("可疑写入者：提交 %s（%s，%s）"
+                       % (sp["commit"].get("sha"), sp["commit"].get("author"),
+                          sp["commit"].get("date"))) 
+                if sp.get("dirty"):
+                    que += "；工作区还有未提交改动——最可能是手改或脚本在写"
+            elif sp.get("status") == "no-commit":
+                que = "该文件从未被提交过，改动来自工作区（手改/脚本），看 mtime %s" % sp.get("mtime")
+            else:
+                que = (sp.get("note") or "取证不可用：只能看 mtime %s" % sp.get("mtime"))
             findings.append({"item": "阈值状态反复被改",
                              "detail": "%s 那次调整%s（差异维度：%s）：值被反复抹掉，"
                                        "说明有别的写入者在改同一个 .csiv/thresholds.json。"
-                                       "先查是谁在写（另一条流水线 --apply / 手改 / 分支合并 / git checkout），"
+                                       "%s。先查是谁在写（另一条流水线 --apply / 手改 / 分支合并 / git checkout），"
                                        "停掉再重建——否则每周都会重演"
                                        % (rv.get("changedAt"), "、".join(how),
-                                          "、".join(sn.get("diffDims") or []) or "—"),
+                                          "、".join(sn.get("diffDims") or []) or "—", que),
                              "basis": "控制律③：同一处分歧复发=根因没除，不是检查不够"})
         elif rv.get("status") == "unreviewed-chain":
             findings.append({"item": "调整链未验证",

@@ -50,6 +50,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -218,6 +219,56 @@ def record_drift(project: Path, obs: Dict[str, Any]) -> Dict[str, Any]:
                    encoding="utf-8", newline="\n")
     tmp.replace(path)
     return {"status": act, "path": str(path), "rows": len(rows)}
+
+
+def suspects(project: Path, risk: str, changedAt: Optional[str] = None) -> Dict[str, Any]:
+    """「先查谁在写」要给出嫌疑人，而不是让人自己猜。
+
+    判出 state-churn 之后，最有用的下一句是「去看哪个提交/谁的手改」，而不是「请排查」。
+    这里只做**取证**，不做归因：文件 mtime、git 上最后一次改动该文件的提交、工作区是否还有
+    未提交改动、以及台账里这个槽出现过的取值时间线。任何一项拿不到就写拿不到——
+    取证失败不等于没问题，也不许用「未知」冒充「没有」。
+    """
+    tf = project / ".csiv" / "thresholds.json"
+    out: Dict[str, Any] = {"status": "unavailable", "file": str(tf), "mtime": None,
+                           "commit": None, "dirty": None, "observed": [], "note": ""}
+    if tf.exists():
+        out["mtime"] = datetime.fromtimestamp(tf.stat().st_mtime, timezone.utc) \
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+    rel = ".csiv/thresholds.json"
+    try:
+        log = subprocess.run(["git", "-C", str(project), "log", "-1",
+                              "--format=%h%x09%an%x09%ad%x09%s", "--date=iso", "--", rel],
+                             capture_output=True, text=True, timeout=10)
+        if log.returncode == 0:
+            line = (log.stdout or "").strip()
+            if line:
+                parts = line.split("\t")
+                out["commit"] = {"sha": parts[0], "author": parts[1] if len(parts) > 1 else None,
+                                 "date": parts[2] if len(parts) > 2 else None,
+                                 "subject": parts[3] if len(parts) > 3 else None}
+                st = subprocess.run(["git", "-C", str(project), "status", "--porcelain", "--", rel],
+                                    capture_output=True, text=True, timeout=10)
+                if st.returncode == 0:
+                    out["dirty"] = bool((st.stdout or "").strip())
+                out["status"] = "ok"
+                out["note"] = ("最后一次改动来自提交 %s（%s）%s"
+                               % (out["commit"]["sha"], out["commit"]["author"],
+                                  "；但工作区还有未提交改动——最可能是手改或脚本在写"
+                                  if out["dirty"] else ""))
+            else:
+                out["status"] = "no-commit"
+                out["note"] = ("这个文件从未被提交过：改动只能来自工作区（手改 / 脚本 / 流水线），"
+                               "看 mtime %s" % out["mtime"])
+        else:
+            out["note"] = "git 调用失败（%s）：只能看 mtime" % ((log.stderr or "").strip()[:120])
+    except Exception as exc:                          # noqa: BLE001 - 取证失败不能带崩复核
+        out["note"] = "没有可用的 git（%s）：只能看 mtime %s" % (exc, out["mtime"])
+    out["observed"] = [{"at": o.get("at"), "active": o.get("active")}
+                       for o in drift_history(project)
+                       if str(o.get("risk") or "") == risk
+                       and (changedAt is None or str(o.get("changedAt")) == str(changedAt))]
+    return out
 
 
 def propose(project: Path, risk: str) -> Dict[str, Any]:
@@ -485,6 +536,7 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
                     reviews.append({"status": "state-churn", "changedAt": adj.get("changedAt"),
                                     "rebuildCount": len(rb_here), "source": src,
                                     "observedValues": len(vals), "observation": obs,
+                                    "suspects": suspects(project, rec_risk, adj.get("changedAt")),
                                     "snapshot": (obs if not rb_here else
                                                  next((r.get("snapshot") for r in reversed(rb_here)
                                                        if isinstance(r.get("snapshot"), dict)), obs)),

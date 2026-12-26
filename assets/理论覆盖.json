@@ -801,6 +801,20 @@
     "TNR-009",
     "TMD-008"
    ]
+  },
+  {
+   "id": "TUNESUSPECT",
+   "kind": "治理",
+   "title": "诊断必须给嫌疑人：state-churn 附带取证——文件 mtime、最后一次改动该文件的提交与作者、工作区是否还有未提交改动、台账里出现过的取值时间线；取证失败标 unavailable 并给出 mtime，不把「查不到」写成「没问题」",
+   "impl": [
+    "scripts/调参.py",
+    "scripts/巡检.py"
+   ],
+   "cases": [
+    "CHU-001",
+    "CHU-002",
+    "CHU-003"
+   ]
   }
  ]
 }

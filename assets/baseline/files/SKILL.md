@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.42.0
+  version: 1.43.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.42.0
+version: 1.43.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -396,6 +396,14 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations, inacti
 - 只有一种错值、一直没修 → 仍是 `not-in-effect`，但带上 `persistedDays`（「这个错值已连续被看到 N 天」）。**持续未处置**和**反复变化**是两种病，处置也不同：前者去修，后者先查谁在写。
 - 去重指纹带取值：同一天同一错值重复巡检只留一条（人一天跑三次不算三次观测），**同一天值真的变了必须记两条**——一天内 A→B 的翻转不是噪声，是有人正在改文件。
 - `--review` 保持只读（查一下不该等于改一下）；要纯读用 `巡检.py --no-drift-record`。台账坏行只丢该行，不因一行手写坏而整份判不出。
+
+**「先查谁在写」要给嫌疑人，不是给一句「请排查」**。判出 `state-churn` 只说明「有别人在写」，把定位工作原样退回给人，等于这一步没做完——而这件事实在是机器做得更准。`suspects()` 随 `state-churn` 一起返回：
+
+- `mtime`：`thresholds.json` 的最后修改时刻（没有 git 时这是唯一线索）。
+- `commit`：git 上**最后一次改动这个文件**的提交（`sha` / 作者 / 时间 / 标题）。巡检文案直接写「可疑写入者：提交 abc1234（张三，2026-12-20 …）」。
+- `dirty`：提交之后工作区还有没有未提交改动。**有 → 最可能是手改或脚本在写**，因为提交不会留脏工作区。
+- `observed`：台账里这个槽出现过的取值时间线，用于分辨「一次事故」和「反复被改」。
+- 取证失败（不是 git 仓库 / 没有 git）→ `status=unavailable` + 说明 + `mtime`。**「查不到」不许写成「没问题」**：取证失败不等于没人写。
 
 **多档全貌：被判的只有本档，但别档的状态必须先看见**。纪律是「换档位不许拿别档的调整判本档」，实现上很容易走成另一头——眼睛只盯本档，别档的调整烂在盘里没人管。`slots_overview()` 逐档给出 `{adjusted, lastChangedAt, hasSlot, inEffect, thresholds}`，周报固定一行：
 
