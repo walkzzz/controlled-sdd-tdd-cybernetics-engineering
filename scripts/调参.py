@@ -17,6 +17,12 @@
 步长刻意小：放宽/收紧都只动 cΔ 5pp、e 2pp、tfb 5min、f 0.5pp，且 cΔ 不得低于该档起点值
 `THRESHOLDS[risk]["c"]` 的 90%——「小幅放宽」不是「放到不红为止」。
 
+**一格一档**：`.csiv/thresholds.json` 用 `byRisk` 给每个风险档各留一格（schema 2）。理由有两条，
+都是真实翻车：① 单槽文件写在 fin 上就把 b2b 的调整整块抹掉，日志还留着「调过」，实际已按起点判；
+② 冷却期若不分档，项目从内部工具升到金融档那天，最该立即收紧的动作会被上一档的调整冻住两周。
+所以写入只改本档那格，冷却期只看本档上次调整；复核时若发现「日志说调过、生效值不是它」，
+判 `not-in-effect`（退 3）——记录与生效状态的分歧，正是本 Skill 最该抓的东西，不该自己制造。
+
 调整本身也是干预，所以还要有**后半段**（v1.35.0 `--review`）：调完两周后用实测值评价这次调整
 有没有用，并给出「保留 / 回滚 / 升级」三种结论——只调不评，等于开环发射器：
 - `effective`：放宽后实测仍达**旧**阈值（放宽没代价），或收紧后实测已达**新**阈值（收紧推动了改进）。
@@ -80,6 +86,59 @@ def _measured(doc: Dict[str, Any]) -> List[Dict[str, Any]]:
             if isinstance(h, dict) and isinstance(h.get("H"), (int, float))]
 
 
+def _read_state(project: Path) -> tuple:
+    """读 `.csiv/thresholds.json` 原文。返回 (doc, 错误串)；错误串非空表示「读不懂」。
+
+    只读不猜：读不懂时调用方必须停手，而不是当成空状态继续写——空状态一写，
+    别档的调整就被永久删掉，且没有任何地方会报错。
+    """
+    tf = project / ".csiv" / "thresholds.json"
+    if not tf.exists():
+        return {}, None
+    try:
+        d = json.loads(tf.read_text(encoding="utf-8"))
+    except Exception as exc:                        # noqa: BLE001
+        return {}, "thresholds.json 不可解析（%s）" % exc
+    if not isinstance(d, dict):
+        return {}, "thresholds.json 顶层不是对象"
+    return d, None
+
+
+def _write_state(project: Path, risk: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """只写**本档那一格**：`byRisk[risk]` 更新，其余档原样保留，顶层镜像最近一次写入。
+
+    为什么不是整文件覆盖：schema 1 只有一个槽，写 fin 会把 b2b 的调整静默抹掉——日志里
+    还留着「b2b 调过」，实际已按理论起点判。一个以「发现静默分歧」为业的工具，不该自己造分歧。
+    """
+    me = _load("度量.py")
+    csiv = project / ".csiv"
+    tf = csiv / "thresholds.json"
+    doc, err = _read_state(project)
+    if err:
+        return {"status": "state-corrupt", "reason": err,
+                "note": "状态文件读不懂就绝不覆盖：覆盖一次等于把别档的调整整块删掉。"
+                        "先修好或移走 .csiv/thresholds.json（上一版在 .bak）"}
+    slots = me.threshold_slots(doc)
+    slots[str(risk)] = {k: payload.get(k) for k in
+                        ("thresholds", "before", "changedAt", "basis", "status")
+                        if payload.get(k) is not None}
+    out: Dict[str, Any] = {"schema": 2, "byRisk": slots, "risk": risk,
+                          "thresholds": payload["thresholds"], "before": payload.get("before"),
+                          "changedAt": payload["changedAt"], "basis": payload.get("basis"),
+                          "appliedBy": payload.get("appliedBy")}
+    if payload.get("status"):
+        out["status"] = payload["status"]            # 顶层镜像：老读者与回滚判据都看这一行
+    csiv.mkdir(parents=True, exist_ok=True)
+    tmp = csiv / "thresholds.json.tmp"
+    tmp.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8", newline="\n")
+    if tf.exists():
+        (csiv / "thresholds.json.bak").write_bytes(tf.read_bytes())
+    tmp.replace(tf)
+    return {"status": "written", "path": str(tf), "slots": sorted(slots),
+            "preserved": sorted(r for r in slots if r != str(risk))}
+
+
 def propose(project: Path, risk: str) -> Dict[str, Any]:
     """给出阈值调整建议。方向、幅度、依据、资格四件事分开说，缺一样都不算建议。"""
     me = _load("度量.py")
@@ -110,20 +169,27 @@ def propose(project: Path, risk: str) -> Dict[str, Any]:
     band = "healthy" if last_h >= me.BAND_HEALTHY else (
         "watch" if last_h >= me.BAND_WATCH else "alert")
 
-    # 冷却期：距上次调整不足 14 天，一律不落盘（收紧也等两周：边调边看才叫闭环）
+    # 冷却期：按**本档**算。别档的调整不冻本档——项目从内部工具升到金融档，第一件该做的事
+    # 就是立即收紧；若被上一档的冷却期冻住两周，等于升档当天没有门禁（这比误报更坏：
+    # 它看上去像「守规矩」）。
     cooldown: Dict[str, Any] = {"active": False}
-    tf = project / ".csiv" / "thresholds.json"
-    prev_change: Dict[str, Any] = {}
-    if tf.exists():
-        try:
-            prev_change = json.loads(tf.read_text(encoding="utf-8"))
-        except Exception:                          # noqa: BLE001
-            prev_change = {}
-        changed = _parse_at(prev_change.get("changedAt"))
+    doc, st_err = _read_state(project)
+    mine = me.threshold_slot(doc, risk)
+    if st_err:
+        cooldown = {"active": False, "stateUnreadable": st_err,
+                    "note": "状态文件读不懂：冷却期无法判定，按「无冷却」看，但落盘会被拒绝（先修文件）"}
+    elif mine:
+        changed = _parse_at(mine.get("changedAt"))
         if changed is not None:
             days = round((_now() - changed).total_seconds() / 86400.0, 2)
             cooldown = {"active": days < COOLDOWN_DAYS, "daysSince": days,
-                        "lastChangedAt": prev_change.get("changedAt")}
+                        "lastChangedAt": mine.get("changedAt"), "risk": risk}
+    others = {r: s.get("changedAt") for r, s in me.threshold_slots(doc).items()
+              if r != str(risk) and isinstance(s, dict) and s.get("changedAt")}
+    if others and not mine:
+        cooldown["otherRiskAdjusted"] = others
+        cooldown["note"] = ("上次调整属于 %s 档，与本档无关：冷却期按档算，本档从未调整过"
+                            % "、".join(sorted(others)))
 
     before = {k: th[k] for k in ("c", "e", "tfb", "f")}
     if band == "alert":
@@ -236,6 +302,15 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
                 "note": "历史损坏时拒绝评价调整：看不见数就说「有效」是最坏的一种撒谎"}
     hist = [h for h in (doc.get("history") or [])
             if isinstance(h, dict) and isinstance(h.get("H"), (int, float))]
+    # 「日志 ↔ 生效值」的一致性前置：复核一份**没在生效**的调整，结论再漂亮也是评纸面。
+    state_doc, state_err = _read_state(project)
+    rolled_back_at = {a.get("rolledBackAdjustment") for a in log
+                      if a.get("status") == "rollback" and a.get("rolledBackAdjustment")}
+    latest_by_risk: Dict[str, Any] = {}
+    for a in log:
+        if a.get("_corrupt") or a.get("status") == "rollback":
+            continue
+        latest_by_risk[str(a.get("risk") or "")] = a.get("changedAt")
     reviews: List[Dict[str, Any]] = []
     for adj in log:
         if adj.get("_corrupt"):
@@ -253,6 +328,32 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
                             "note": "记录属于 %s 档，当前按 %s 档看：不同档的阈值不是同一把尺子，不评价"
                                     % (rec_risk, risk)})
             continue
+        if adj.get("changedAt") in rolled_back_at:
+            reviews.append({"status": "rolled-back", "changedAt": adj.get("changedAt"),
+                            "note": "这条调整已被回滚记录撤销：阈值已写回旧值，不再评价"})
+            continue
+        latest = latest_by_risk.get(rec_risk)
+        if latest and latest != adj.get("changedAt"):
+            reviews.append({"status": "superseded", "changedAt": adj.get("changedAt"),
+                            "supersededBy": latest,
+                            "note": "已被同档 %s 的调整取代：评价它等于建议退回一个已被否掉的结论"
+                                    % latest})
+            continue
+        if not state_err and rec_risk:
+            slot = me.threshold_slot(state_doc, rec_risk)
+            want = adj.get("thresholds") if isinstance(adj.get("thresholds"), dict) else {}
+            got = (slot or {}).get("thresholds")
+            got = got if isinstance(got, dict) else {}
+            same = bool(want) and all(k in got and abs(float(got[k]) - float(v)) <= 1e-9
+                                      for k, v in want.items())
+            if not same:
+                reviews.append({"status": "not-in-effect", "changedAt": adj.get("changedAt"),
+                                "activeChangedAt": (slot or {}).get("changedAt"),
+                                "active": dict(got), "recorded": dict(want),
+                                "note": "日志说这条调过，但 %s 档当前生效值不是它（生效来自 %s）："
+                                        "调整被覆盖或状态丢失，必须重建——否则「调过阈值」只是纸面事实"
+                                        % (rec_risk, (slot or {}).get("changedAt") or "无任何生效槽")})
+                continue
         before = adj.get("before") if isinstance(adj.get("before"), dict) else {}
         after = adj.get("thresholds") if isinstance(adj.get("thresholds"), dict) else {}
         dims = [k for k in ("c", "e", "tfb", "f")
@@ -327,9 +428,12 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
         reviews.append(rec)
 
     need = [r for r in reviews if r["status"] in ("rollback-needed", "escalate")]
+    inactive = [r for r in reviews if r["status"] == "not-in-effect"]
     short = [r for r in reviews if r["status"] == "insufficient-post"]
     if need:
         status = "rollback-needed" if any(r["status"] == "rollback-needed" for r in need) else "escalate"
+    elif inactive:
+        status = "not-in-effect"
     elif short:
         status = "insufficient-post"
     elif any(r["status"] in ("log-corrupt", "unusable") for r in reviews):
@@ -344,7 +448,8 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
         status = "not-due"
     return {"status": status, "reviews": reviews,
             "rollbackCandidates": [r["changedAt"] for r in reviews if r["status"] == "rollback-needed"],
-            "escalations": [r["changedAt"] for r in reviews if r["status"] == "escalate"]}
+            "escalations": [r["changedAt"] for r in reviews if r["status"] == "escalate"],
+            "inactive": [r["changedAt"] for r in inactive]}
 
 
 def rollback(project: Path, review: Dict[str, Any], note: str = "") -> Dict[str, Any]:
@@ -371,13 +476,9 @@ def rollback(project: Path, review: Dict[str, Any], note: str = "") -> Dict[str,
                "before": dict(after), "changedAt": _now().strftime("%Y-%m-%dT%H:%M:%SZ"),
                "basis": "回滚 %s 的调整：%s" % (target["changedAt"], target.get("note", "")),
                "note": note, "status": "rollback", "appliedBy": "scripts/调参.py"}
-    tmp = csiv / "thresholds.json.tmp"
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8", newline="\n")
-    bak = csiv / "thresholds.json.bak"
-    if (csiv / "thresholds.json").exists():
-        bak.write_bytes((csiv / "thresholds.json").read_bytes())
-    tmp.replace(csiv / "thresholds.json")
+    wr = _write_state(project, str(src.get("risk") or ""), payload)
+    if wr["status"] != "written":
+        return {"status": wr["status"], "reason": wr.get("reason"), "note": wr.get("note")}
     rec = {"status": "rollback", "changedAt": payload["changedAt"], "before": dict(after),
            "thresholds": new_th, "basis": payload["basis"], "note": note,
            "rolledBackAdjustment": target["changedAt"], "dims": dims}
@@ -401,13 +502,9 @@ def apply_proposal(project: Path, prop: Dict[str, Any], note: str = "") -> Dict[
                "before": prop["before"], "changedAt": _now().strftime("%Y-%m-%dT%H:%M:%SZ"),
                "basis": prop["basis"], "note": note,
                "appliedBy": "scripts/调参.py"}
-    tmp = csiv / "thresholds.json.tmp"
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                   encoding="utf-8", newline="\n")
-    bak = csiv / "thresholds.json.bak"
-    if (csiv / "thresholds.json").exists():
-        bak.write_bytes((csiv / "thresholds.json").read_bytes())
-    tmp.replace(csiv / "thresholds.json")
+    wr = _write_state(project, prop["risk"], payload)
+    if wr["status"] != "written":
+        return {"status": wr["status"], "reason": wr.get("reason"), "note": wr.get("note")}
     # 追加调整日志：thresholds.json 只留当前值，旧的一次调整会被下一次覆盖，
     # 而「调过几次、每次结果如何」正是复核要用的证据。
     _append_log(project, {"schema": 1, "status": prop["status"], "risk": prop["risk"],
@@ -454,7 +551,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.rollback:
             rev["rollback"] = rollback(project, rev, args.note)
         print(json.dumps(rev, ensure_ascii=False, indent=None if args.json else 2))
-        if rev["status"] in ("rollback-needed", "escalate"):
+        if rev["status"] in ("rollback-needed", "escalate", "not-in-effect"):
             return 3
         if rev["status"] in ("insufficient-post", "metrics-corrupted"):
             return 2

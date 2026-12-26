@@ -217,11 +217,16 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         return dict(out, status="unknown", note="复核不可用：%s" % exc)
 
     real = [a for a in log if not a.get("_corrupt") and a.get("status") != "rollback"]
+    # 已回滚 / 已被同档后一次调整取代的记录不算「现役调整」：数进分母会让「都复核过」永远不成立，
+    # 而它们其实已经被处理掉了（处理掉不等于没处理）。
+    by_at = {r.get("changedAt"): r.get("status") for r in (rev.get("reviews") or [])}
+    real = [a for a in real if by_at.get(a.get("changedAt")) not in ("superseded", "rolled-back")]
     if not real:
         return out
     without = [a for a in real if not str(a.get("basis") or "").strip()]
     reviews = [r for r in (rev.get("reviews") or [])]
     pending = [r for r in reviews if r.get("status") in ("rollback-needed", "escalate")]
+    inactive = [r for r in reviews if r.get("status") == "not-in-effect"]
     done = [r for r in reviews if r.get("status") in ("effective", "marginal")]
     waiting = [r for r in reviews if r.get("status") in ("not-due", "insufficient-post")]
 
@@ -229,11 +234,17 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         status = "no-basis"
         note = ("%d 次调整没写依据：没有依据的调整两周后无法判断该保留还是回滚，"
                 "等于把阈值当心情" % len(without))
-    elif pending:
+    elif pending or inactive:
         status = "pending-action"
-        note = ("%d 次已知无效的调整未纠正（%s）：升档前必须先回滚/升级，"
-                "否则「按逃逸率调阈值」这句话没有兑现"
-                % (len(pending), "、".join(str(r.get("changedAt")) for r in pending[:3])))
+        bits = []
+        if pending:
+            bits.append("%d 次已知无效的调整未纠正（%s）"
+                        % (len(pending), "、".join(str(r.get("changedAt")) for r in pending[:3])))
+        if inactive:
+            bits.append("%d 次调整只有记录、没有生效（%s）"
+                        % (len(inactive), "、".join(str(r.get("changedAt")) for r in inactive[:3])))
+        note = ("；".join(bits) + "：升档前必须先回滚/升级/重建，"
+                "否则「按逃逸率调阈值」这句话没有兑现")
     elif real and len(done) == len(real) and all(r.get("status") == "effective" for r in done):
         status = "ok"
         note = "%d 次调整全部有依据、已复核且有效" % len(real)
@@ -247,7 +258,8 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
 
     return {"status": status, "adjusted": len(real), "reviewed": len(done),
             "unreviewed": len(waiting), "withoutBasis": len(without),
-            "pendingAction": [r.get("changedAt") for r in pending], "note": note}
+            "notInEffect": len(inactive),
+            "pendingAction": [r.get("changedAt") for r in pending + inactive], "note": note}
 
 
 def assess(project: Path, declare: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

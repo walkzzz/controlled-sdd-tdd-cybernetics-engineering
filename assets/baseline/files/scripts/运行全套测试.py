@@ -2091,6 +2091,97 @@ def test_tune_thresholds():
         expected='insufficient-post / exit 2', actual='%s exit=%s' % (o.get('status'), r['exit_code']))
 
 
+    # ADJ-011..014：一格一档（v1.39.0）。1.38.0 修了「读」的一侧（异档只标 risk-mismatch），
+    # 但「写」的一侧还留着两个洞：冷却期不分档（升档当天最该收紧，却被上一档的调整冻住两周）、
+    # 状态文件只有一个槽（写 fin 就把 b2b 的调整整块抹掉，且没有任何地方报错）。
+    # 修完还要能发现「日志说调了、生效值不是它」——否则这类静默分歧仍然只能靠人眼。
+    _RISING = [("2026-12-03T00:00:00Z", "2026-W49", 0.12),
+               ("2026-12-10T00:00:00Z", "2026-W50", 0.20),
+               ("2026-12-17T00:00:00Z", "2026-W51", 0.24)]
+
+    # ADJ-011：别档的调整不冻本档——项目升到金融档，当天就该能收紧，不必等两周
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _hist(p, _RISING)
+        run(f'{PY} {q(tune)} {q(p)} --risk b2b --apply --json')
+        r = run(f'{PY} {q(tune)} {q(p)} --risk financial --json')
+        o = json.loads(r['stdout'])
+        r2 = run(f'{PY} {q(tune)} {q(p)} --risk financial --apply --json')
+        o2 = json.loads(r2['stdout'])
+    rec('ADJ-011', '调参', '冷却期按档算：b2b 刚调过也不冻 financial（升档当天可收紧）',
+        o['cooldown']['active'] is False and o['canApply'] is True
+        and (o['cooldown'].get('otherRiskAdjusted') or {}).get('b2b')
+        and o['after']['c'] == 0.85
+        and o2['apply']['status'] == 'applied',
+        {'cooldown': o.get('cooldown'), 'after': o.get('after'), 'apply': o2.get('apply', {}).get('status')},
+        expected='cooldown 不活跃 / financial c 0.90→0.85 / applied',
+        actual='%s %s' % (o['cooldown'].get('active'), o2.get('apply', {}).get('status')))
+
+    # ADJ-012：两档各占一格，互不覆盖（写 fin 不许把 b2b 的调整抹掉）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _hist(p, _RISING)
+        run(f'{PY} {q(tune)} {q(p)} --risk b2b --apply --json')
+        run(f'{PY} {q(tune)} {q(p)} --risk financial --apply --json')
+        tf = json.loads((p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8'))
+        mc = _load_script('度量.py')
+        s1 = mc.load_threshold_overrides(p, 'b2b')
+        c_b2b = mc.active_thresholds('b2b')['c']
+        s2 = mc.load_threshold_overrides(p, 'financial')
+        c_fin = mc.active_thresholds('financial')['c']
+    rec('ADJ-012', '调参', '一格一档：byRisk 同时留住 b2b 与 financial，度量各按各的值判',
+        tf.get('schema') == 2 and sorted((tf.get('byRisk') or {}).keys()) == ['b2b', 'financial']
+        and s1['status'] == 'applied' and c_b2b == 0.75
+        and s2['status'] == 'applied' and c_fin == 0.85,
+        {'schema': tf.get('schema'), 'slots': sorted((tf.get('byRisk') or {}).keys()),
+         'c_b2b': c_b2b, 'c_fin': c_fin},
+        expected='schema 2 / 两槽 / b2b 0.75 / financial 0.85',
+        actual='%s %s %s' % (tf.get('schema'), c_b2b, c_fin))
+
+    # ADJ-013：日志说调过、生效值里没有 -> not-in-effect（退 3），绝不按「有效」放过
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "financial",
+                                             "byRisk": {"financial": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+    rec('ADJ-013', '调参复核', '日志有调整、生效值不是它 -> not-in-effect 退 3（纸面调整不算调整）',
+        r['exit_code'] == 3 and o['status'] == 'not-in-effect'
+        and o['reviews'][0]['status'] == 'not-in-effect' and o['inactive'] == ['2026-11-01T00:00:00Z'],
+        {'exit': r['exit_code'], 'status': o.get('status'), 'inactive': o.get('inactive')},
+        expected='not-in-effect / exit 3', actual='%s exit=%s' % (o.get('status'), r['exit_code']))
+
+    # ADJ-014：同档旧记录被后一次调整取代 -> superseded，不算错也不评价（评价它等于建议退回旧结论）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        C4 = {"c": 0.72, "e": 0.12, "tfb": 18.0, "f": 0.03}
+        lines = [json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+                             "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z",
+                             "basis": "夹具"}, ensure_ascii=False),
+                 json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": A4,
+                             "thresholds": C4, "changedAt": "2026-11-20T00:00:00Z",
+                             "basis": "夹具"}, ensure_ascii=False)]
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text("\n".join(lines) + "\n",
+                                                          encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b", "thresholds": C4,
+                                             "before": A4, "changedAt": "2026-11-20T00:00:00Z"})
+        _post(p, [("2026-11-28T00:00:00Z", "2026-W48", 0.78),
+                  ("2026-12-05T00:00:00Z", "2026-W49", 0.78)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --risk b2b --json')
+        o = json.loads(r['stdout'])
+        sts = [x['status'] for x in o['reviews']]
+    rec('ADJ-014', '调参复核', '旧记录被同档后一次调整取代 -> superseded，不误判为状态丢失',
+        r['exit_code'] == 0 and sts == ['superseded', 'effective']
+        and o['inactive'] == [],
+        {'exit': r['exit_code'], 'statuses': sts, 'top': o.get('status')},
+        expected='superseded / effective / exit 0', actual=str(sts))
+
+
 def test_patrol_tune_review():
     """TNR-001..004：巡检必须主动问「上次调阈值管用没」，且分清「要动手」与「还不到时候」。
 
@@ -2175,6 +2266,34 @@ def test_patrol_tune_review():
         expected='escalate / 文案含「回滚等于盖问题」', actual=str(tr.get('status')))
 
 
+    # TNR-005：日志有调整、生效值不是它 -> 进偏差（要重建），且定级判 pending-action 拦升档
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(json.dumps(
+            {"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+             "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "夹具"},
+            ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "financial",
+                                             "byRisk": {"financial": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-08T00:00:00Z", "week": "2026-W45", "H": 0.20, "band": "healthy",
+             "c": 0.86, "e": 0.05, "tfb": 8.0, "f": 0.01},
+            {"at": "2026-11-15T00:00:00Z", "week": "2026-W46", "H": 0.20, "band": "healthy",
+             "c": 0.88, "e": 0.05, "tfb": 8.0, "f": 0.01}]})
+        r = pt.inspect(p, 'b2b')
+        items = [f['item'] for f in r['findings']]
+        tr = r.get('tuneReview') or {}
+        md = pt.render(r)
+    rec('TNR-005', '巡检·调参复核', '调整没在生效 -> 进偏差「阈值调整未生效」，周报点名状态丢失',
+        '阈值调整未生效' in items and tr.get('status') == 'not-in-effect'
+        and '状态丢失' in md,
+        {'items': items, 'status': tr.get('status')},
+        expected='findings 含「阈值调整未生效」/ status=not-in-effect',
+        actual=str(tr.get('status')))
+
+
 def test_maturity_threshold_discipline():
     """TMD-001..004：M4「按逃逸率调阈值」要证据，不是「调过阈值」。
 
@@ -2257,6 +2376,32 @@ def test_maturity_threshold_discipline():
         and a.get('upgradeBlocked') is True,
         {'status': disc.get('status'), 'withoutBasis': disc.get('withoutBasis')},
         expected='no-basis / withoutBasis=1 / blocked', actual=str(disc.get('status')))
+
+
+    # TMD-005：调整只有记录、没有生效 -> pending-action（硬伤），不是「ok」也不是「absent」
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(json.dumps(
+            {"schema": 1, "status": "relax", "risk": "b2b", "before": B4,
+             "thresholds": A4, "changedAt": "2026-11-01T00:00:00Z", "basis": "连续两周上升"},
+            ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 2, "risk": "financial",
+                                             "byRisk": {"financial": {"thresholds": {"c": 0.85}}},
+                                             "thresholds": {"c": 0.85}})
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-08T00:00:00Z", "week": "2026-W45", "H": 0.20, "band": "healthy",
+             "c": 0.86, "e": 0.05, "tfb": 8.0, "f": 0.01}]})
+        a = mo.assess(p)
+        disc = a.get('thresholdDiscipline') or {}
+    rec('TMD-005', '成熟度·阈值纪律', '调整没在生效 -> pending-action（notInEffect=1）且拦升档',
+        disc.get('status') == 'pending-action' and disc.get('notInEffect') == 1
+        and disc.get('pendingAction') == ['2026-11-01T00:00:00Z']
+        and a.get('upgradeBlocked') is True,
+        {'status': disc.get('status'), 'notInEffect': disc.get('notInEffect'),
+         'blocked': a.get('upgradeBlocked')},
+        expected='pending-action / notInEffect=1 / blocked',
+        actual=str(disc.get('status')))
 
 
 def test_tune_review_risk_scope():

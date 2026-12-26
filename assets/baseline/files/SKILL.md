@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.38.0
+  version: 1.39.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.38.0
+version: 1.39.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -316,7 +316,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 
 1. **方向**：跌破预警线 → `tighten`（cΔ +5pp、e −2pp、tfb −5min、f −0.5pp，`urgency=high`）；连续 ≥2 周 H 上升且本周健康 → `relax`（反向小幅，且 cΔ 不低于该档起点 90%）；其余 `hold`——**H 在观察区不是放宽的理由**。
 2. **资格**：不足 3 周历史 → `insufficient-data` 退 2；距上次调整 <14 天 → `cooldown`，`--apply` 退 3 不写盘（每周都调等于没阈值）。
-3. **生效**：`--apply` 写 `.csiv/thresholds.json`（`before`/`after`/`changedAt`/`basis`），`度量.py` 的 `load_threshold_overrides` 下次就按新阈值判；换 `--risk` 档位时旧覆盖**不沿用**（金融档的阈值套到内部工具上是两回事）。
+3. **生效**：`--apply` 写 `.csiv/thresholds.json`（`before`/`after`/`changedAt`/`basis`），`度量.py` 的 `load_threshold_overrides` 下次就按新阈值判；换 `--risk` 档位时旧覆盖**不沿用**（金融档的阈值套到内部工具上是两回事），且各档在 `byRisk` 里各占一格（写 fin 不会抹掉 b2b）。
 4. **留档**：调整同时追加到最新一条历史的 `interventions`——没它，两周后没人知道「为什么这个阈值和理论起点不一样」。
 
 核查一眼：`python3 scripts/调参.py <项目根> --risk b2b --json` 应给出 `status`（relax/tighten/hold）、`before`/`after`、`basis`；`度量.py` 输出里的 `thresholdSource.status=applied` 表示覆盖已生效。
@@ -338,7 +338,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 - `marginal` / `insufficient-post` / `not-due` / `log-corrupt` → **只进证据脚注**，不进偏差。
 - 从没调过 → `no-adjustments`，周报写明「按档位起点判」，不虚报偏差、也不崩。
 
-JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations}`。
+JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations, inactive}`。
 
 **阈值纪律是升档证据，不是加分项（`成熟度.py`）**：M4 的原话是「按逃逸率调阈值」，但早期实现只数了「history 里有没有 interventions」——于是「每次调整写依据、两周后复核、放宽无效回滚」和「觉得紧了就松 5 个点」拿到同一个 M4。后者是给自家红灯打麻药，不该算进化环在工作。`assess()` 现在附带 `thresholdDiscipline{status, adjusted, reviewed, unreviewed, withoutBasis, pendingAction}`：
 
@@ -347,13 +347,27 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations}`。
 | `absent` | 没调过阈值 | 不是错，也不构成升档证据 |
 | `ok` | 有依据、已复核且有效 | 可作为 M4/M5 证据 |
 | `unreviewed` | 还没到评价时间 | 升档证据不足（不判错），`nextStep` 提示先补 `--review` |
-| `pending-action` | 已知无效的调整没纠正 | `upgradeBlocked=true`，`nextStep` 先处理纪律 |
+| `pending-action` | 已知无效的调整没纠正，或日志里的调整没在生效（`notInEffect`） | `upgradeBlocked=true`，`nextStep` 先处理纪律 |
 | `no-basis` | 调整没写依据 | `upgradeBlocked=true`，违反「每次调整留档」 |
 | `unknown` | 复核本身不可用 | 不冒充证据 |
 
 纪律同时出现在周报成熟度行（`阈值纪律：no-basis（**拦升档**）`）与 JSON `maturity.thresholdDiscipline/upgradeBlocked`；「调整没写依据」另进偏差（要人手补），而已知无效（`pending-action`）不重复报——它已经由 `tuneReview` 那条偏差覆盖。
 
 **换档位不许拿别档的调整判本档**：`--review` 只看记录的 `before`/`after`，不看记录属于哪一档，于是用金融档（90%）跑复核会把内部工具（60%）那次「放宽到 75」判成放宽过头，凭空造出一条「要回滚」。现在记录带 `risk`，异档记录标 `risk-mismatch` 留痕但**不评价**——和 `度量.py` 换档不沿用旧覆盖是同一条纪律。
+
+**一格一档：写的一侧也要按档隔离**（修完「读」不等于修完「写」）。两处仍是单槽假设：
+
+1. **冷却期不分档**。`propose()` 原先直接读 `thresholds.json` 的 `changedAt`，于是项目从内部工具升到金融档那天——最该立刻收紧的那天——被上一档的调整冻住两周。现在冷却期只认**本档**上次调整；别档刚调过则写进 `cooldown.otherRiskAdjusted` 并注明「与本档无关」。
+2. **状态文件只有一个槽**。写 financial 会把 b2b 的调整**整块抹掉**，而抹掉是静默的：日志里还留着「b2b 调过」，实际已按理论起点判。现在 `.csiv/thresholds.json` 是 schema 2：`byRisk` 每档一格，写入只改本档那格，顶层 `risk`/`thresholds`/`changedAt` 保留为最近一次写入的镜像（老读者与回滚判据照旧可读）。读不懂状态文件时**拒绝覆盖**（`state-corrupt`），因为覆盖一次等于删掉别档的调整。
+
+顺着这条纪律，复核多两个前置判定——它们回答的是「这份调整到底在不在生效」，而不是「它有没有用」：
+
+| 结论 | 判据 | 处理 |
+|---|---|---|
+| `not-in-effect` | 日志里最后一条本档调整，与当前生效槽不一致（或本档根本没有生效槽） | **退 3**，进偏差「阈值调整未生效」，先重建再谈「调过」；定级判 `pending-action` |
+| `superseded` | 不是本档最后一条（已被同档后一次调整取代） | 只进脚注，不评价——评价它等于建议退回一个已被否掉的结论 |
+
+已回滚的记录同样不再评价（`rolled-back`）。`review_adjustments()` 因此多返回 `inactive`，`巡检.py` 的 `tuneReview` 与周报行同步带上它。
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 

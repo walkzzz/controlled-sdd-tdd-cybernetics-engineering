@@ -160,11 +160,34 @@ def active_thresholds(risk: str) -> Dict[str, float]:
     return base
 
 
+def threshold_slots(doc: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """状态文件里的「按档位分开的覆盖槽」：`byRisk` 是 schema 2 的正本，schema 1 用顶层当单槽。
+
+    为什么必须分槽：schema 1 只有一个槽，写 fin 就把 b2b 的调整**整块抹掉**——而抹掉是静默的：
+    日志里还留着「b2b 调过」，实际却按理论起点判。这种「记录说调了、生效值不是它」的分歧
+    正是本 Skill 最该抓的一类失效，不能由自己制造。
+    """
+    slots = doc.get("byRisk")
+    out: Dict[str, Dict[str, Any]] = {}
+    if isinstance(slots, dict):
+        out = {str(k): v for k, v in slots.items() if isinstance(v, dict)}
+    if not out and str(doc.get("risk") or "") and isinstance(doc.get("thresholds"), dict):
+        out = {str(doc["risk"]): {k: doc.get(k) for k in
+                                  ("thresholds", "before", "changedAt", "basis", "status")}}
+    return out
+
+
+def threshold_slot(doc: Dict[str, Any], risk: str) -> Optional[Dict[str, Any]]:
+    """取本档的覆盖槽；没有就是没有——绝不拿别档的槽顶上来。"""
+    return threshold_slots(doc).get(str(risk))
+
+
 def load_threshold_overrides(project: Path, risk: str) -> Dict[str, Any]:
-    """读 `.csiv/thresholds.json` 并把覆盖项灌进模块级 `_THRESHOLD_OVERRIDE`。
+    """读 `.csiv/thresholds.json` 并把**本档**的覆盖灌进模块级 `_THRESHOLD_OVERRIDE`。
 
     换档位（`--risk` 变了）时**不沿用**旧覆盖：金融档的阈值套到内部工具上是两回事，
     沿用的后果是「看着更严」而实际放行了本该拦的改动。缺文件/坏文件都不算错（还没调过）。
+    schema 2 的 `byRisk` 让各档各占一格，换档不再销毁别档的调整（见 threshold_slots）。
     """
     global _THRESHOLD_OVERRIDE
     _THRESHOLD_OVERRIDE = {}
@@ -178,14 +201,19 @@ def load_threshold_overrides(project: Path, risk: str) -> Dict[str, Any]:
                 "note": "thresholds.json 不可解析：按理论起点判，先修好它"}
     if not isinstance(d, dict):
         return {"status": "corrupt", "reason": "顶层不是对象"}
-    if str(d.get("risk") or "") and str(d.get("risk")) != risk:
-        return {"status": "risk-mismatch", "fileRisk": d.get("risk"), "risk": risk,
-                "note": "覆盖表属于另一个风险档：不沿用，按本档起点判"}
-    vals = d.get("thresholds") if isinstance(d.get("thresholds"), dict) else {}
+    slots = threshold_slots(d)
+    slot = slots.get(str(risk))
+    if slot is None:
+        if slots:
+            return {"status": "risk-mismatch", "fileRisk": sorted(slots), "risk": risk,
+                    "note": "覆盖表里没有本档的槽：不沿用别档的值，按本档起点判"}
+        return {"status": "absent"}
+    vals = slot.get("thresholds") if isinstance(slot.get("thresholds"), dict) else {}
     _THRESHOLD_OVERRIDE = {k: float(v) for k, v in vals.items()
                            if k in THRESHOLDS[risk] and isinstance(v, (int, float))}
     return {"status": "applied", "risk": risk, "thresholds": dict(_THRESHOLD_OVERRIDE),
-            "changedAt": d.get("changedAt"), "basis": d.get("basis")}
+            "changedAt": slot.get("changedAt"), "basis": slot.get("basis"),
+            "slots": sorted(slots)}
 
 
 def control_actions(m: Dict[str, Any], risk: str) -> List[Dict[str, str]]:

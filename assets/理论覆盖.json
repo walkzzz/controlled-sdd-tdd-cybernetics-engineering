@@ -719,6 +719,25 @@
         "TMD-004",
         "MATP-001"
       ]
+    },
+    {
+      "id": "TUNESLOT",
+      "kind": "治理",
+      "title": "一格一档：状态按风险档分槽写入、冷却期按档计算；记录与生效值不一致判 not-in-effect（纸面调整不算调整），被同档后一次调整取代判 superseded",
+      "impl": [
+        "scripts/调参.py",
+        "scripts/度量.py",
+        "scripts/巡检.py",
+        "scripts/成熟度.py"
+      ],
+      "cases": [
+        "ADJ-011",
+        "ADJ-012",
+        "ADJ-013",
+        "ADJ-014",
+        "TNR-005",
+        "TMD-005"
+      ]
     }
   ]
 }

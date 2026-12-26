@@ -462,6 +462,15 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                              "detail": "%s 那次收紧后实测仍在新阈值之外（%s）：阈值不是瓶颈，"
                                        "要停线/升级干预，回滚等于把问题盖回去" % (rv.get("changedAt"), what),
                              "basis": "控制律③：收紧无效升级，不许回滚"})
+        elif rv.get("status") == "not-in-effect":
+            findings.append({"item": "阈值调整未生效",
+                             "detail": "%s 那次调整在日志里有、在生效值里没有（当前生效来自 %s）："
+                                       "调整被覆盖或状态文件被改，先重建再谈「调过阈值」"
+                                       % (rv.get("changedAt"), rv.get("activeChangedAt") or "无任何生效槽"),
+                             "basis": "控制律③：记录与生效状态必须一致（纸面调整不算调整）"})
+        elif rv.get("status") == "superseded":
+            history_note.append("阈值调整 %s 已被同档 %s 取代：不评价（评价它等于建议退回旧结论）"
+                                % (rv.get("changedAt"), rv.get("supersededBy")))
         elif rv.get("status") == "marginal":
             history_note.append("阈值调整 %s 判 marginal（实测落在新旧阈值之间）：站得住但余量被吃掉，"
                                 "继续观察，别急着再动" % rv.get("changedAt"))
@@ -514,7 +523,8 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                            "reviews": [{k: v for k, v in rv.items() if k != "dims"}
                                        for rv in (tune.get("reviews") or [])],
                            "rollbackCandidates": tune.get("rollbackCandidates") or [],
-                           "escalations": tune.get("escalations") or []},
+                           "escalations": tune.get("escalations") or [],
+                           "inactive": tune.get("inactive") or []},
             "laws": laws, "quarantine": quar, "mutation": mutation,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
@@ -555,6 +565,7 @@ def render(r: Dict[str, Any]) -> str:
                "marginal": "有调整判 marginal：站得住但余量被吃掉，继续观察",
                "rollback-needed": "**有放宽无效的调整，需回滚**",
                "escalate": "**有收紧无效的调整，需停线/升级**",
+               "not-in-effect": "**日志里的调整没在生效（状态丢失），需重建**",
                "insufficient-post": "调整后观测不足两周，暂不评价",
                "not-due": "调整未满两周，复核未到期",
                "no-adjustments": "从未调整过阈值（按档位起点判）",
