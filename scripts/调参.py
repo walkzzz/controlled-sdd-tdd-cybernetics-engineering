@@ -17,10 +17,21 @@
 步长刻意小：放宽/收紧都只动 cΔ 5pp、e 2pp、tfb 5min、f 0.5pp，且 cΔ 不得低于该档起点值
 `THRESHOLDS[risk]["c"]` 的 90%——「小幅放宽」不是「放到不红为止」。
 
+调整本身也是干预，所以还要有**后半段**（v1.35.0 `--review`）：调完两周后用实测值评价这次调整
+有没有用，并给出「保留 / 回滚 / 升级」三种结论——只调不评，等于开环发射器：
+- `effective`：放宽后实测仍达**旧**阈值（放宽没代价），或收紧后实测已达**新**阈值（收紧推动了改进）。
+- `marginal`：实测落在新旧阈值之间（放宽吃掉的只是余量 / 收紧还在改进路上）。
+- `rollback-needed`：**放宽**后实测连**新**阈值都不达 → 放宽只换来一次自由落体，回滚（`--rollback`）。
+- `escalate`：**收紧**后实测仍在**新**阈值之外 → 阈值不是瓶颈，回滚会把暴露盖回去，必须停线/升级干预。
+
+> 为什么不用 H 判调整效果：H 是七维观测的函数，与阈值无关；阈值只改「判红判绿」。
+> 用 H 评价调参，逻辑上就问错了对象——所以这里逐维度比「实测值 vs 新旧阈值」。
+
 用法：
     python3 scripts/调参.py <项目根> [--risk b2b] [--json]      # 只看建议，不写盘
     python3 scripts/调参.py <项目根> --risk b2b --apply        # 落盘（受 cooldown 约束）
-退出码：0 有建议（hold 也算）；3 cooldown 拒绝落盘；2 参数/项目错误或样本不足。
+    python3 scripts/调参.py <项目根> --review [--rollback]     # 评价历史调整；--rollback 撤销放宽无效那次
+退出码：0 有建议（hold 也算）/ 全部调整有效；3 cooldown 拒绝落盘、需回滚或需升级；2 参数/项目错误或样本不足。
 """
 from __future__ import annotations
 
@@ -36,6 +47,9 @@ SKILL_ROOT = Path(__file__).resolve().parent.parent
 MIN_WEEKS = 3          # 少于 3 周的历史只够看趋势，不够改阈值
 COOLDOWN_DAYS = 14     # 理论：每次调整后至少观察两周
 TREND_LOOKBACK = 4     # 判「连续上升」最多回看几周
+REVIEW_AFTER_DAYS = 14  # 调整后至少两周才评价，和冷却期同一个道理
+POST_MIN_WEEKS = 2      # 至少两周调整后观测才配下结论
+HIGHER_BETTER = {"c"}   # 变更覆盖率越高越好；e / tfb / f 越低越好
 
 
 def _load(name: str):
@@ -150,6 +164,214 @@ def propose(project: Path, risk: str) -> Dict[str, Any]:
             "canApply": action != "hold" and not cooldown.get("active")}
 
 
+def _append_log(project: Path, rec: Dict[str, Any]) -> None:
+    """把一条调整记录追加到 `.csiv/thresholds-log.jsonl`（只追加，不改旧行）。
+
+    为什么单独记日志：`thresholds.json` 只保留**当前**生效值，旧的一次调整会被下一次覆盖，
+    而「调过几次、每次结果如何」正是复核要用的东西——写在单一文件里等于每次都销毁上一次的证据。
+    """
+    p = project / ".csiv" / "thresholds-log.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _read_log(project: Path) -> List[Dict[str, Any]]:
+    p = project / ".csiv" / "thresholds-log.jsonl"
+    out: List[Dict[str, Any]] = []
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+                out.append(d if isinstance(d, dict) else {"_corrupt": line[:120]})
+            except Exception:                        # noqa: BLE001
+                out.append({"_corrupt": line[:120]})
+    if not out:
+        # 兼容 1.34.0：那时只写 thresholds.json，没有日志。用当前生效值合成一条，
+        # 不猜更早的历史（猜出来的时间线比没有时间线更坏）。
+        tf = project / ".csiv" / "thresholds.json"
+        if tf.exists():
+            try:
+                d = json.loads(tf.read_text(encoding="utf-8"))
+                if isinstance(d.get("thresholds"), dict) and isinstance(d.get("before"), dict):
+                    out.append({"schema": 1, "risk": d.get("risk"),
+                                "before": d["before"], "thresholds": d["thresholds"],
+                                "changedAt": d.get("changedAt"), "basis": d.get("basis"),
+                                "synthetic": True})
+            except Exception:                        # noqa: BLE001
+                pass
+    return out
+
+
+def _passes(dim: str, v: float, th: float) -> bool:
+    return v >= th if dim in HIGHER_BETTER else v <= th
+
+
+def review_adjustments(project: Path, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """评价历史调整：每个维度比「调整后两周实测均值」与「旧阈值 / 新阈值」。
+
+    三种结论刻意分开，因为它们对应三种完全不同的下一步：
+    - 放宽无效（`rollback-needed`）→ 回滚，别再自我纵容；
+    - 收紧无效（`escalate`）→ 升级干预/停线，**不能回滚**（回滚等于把刚暴露的问题盖回去）；
+    - 落在中间（`marginal`）→ 继续观察，别急着再动。
+    """
+    me = _load("度量.py")
+    now = now or _now()
+    log = _read_log(project)
+    if not log:
+        return {"status": "no-adjustments", "reviews": [],
+                "note": "本项目没有阈值调整记录：没有调整就没有可复核的东西"}
+    try:
+        doc = me.load_history(project)
+    except Exception as exc:                          # noqa: BLE001
+        return {"status": "metrics-corrupted", "reason": str(exc), "reviews": [],
+                "note": "历史损坏时拒绝评价调整：看不见数就说「有效」是最坏的一种撒谎"}
+    hist = [h for h in (doc.get("history") or [])
+            if isinstance(h, dict) and isinstance(h.get("H"), (int, float))]
+    reviews: List[Dict[str, Any]] = []
+    for adj in log:
+        if adj.get("_corrupt"):
+            reviews.append({"status": "log-corrupt", "raw": adj["_corrupt"],
+                            "note": "日志行不可解析：这条调整无法复核，必须手补"})
+            continue
+        if adj.get("status") == "rollback":
+            reviews.append({"status": "rolled-back", "changedAt": adj.get("changedAt"),
+                            "note": "这条是回滚记录，不再评价"})
+            continue
+        before = adj.get("before") if isinstance(adj.get("before"), dict) else {}
+        after = adj.get("thresholds") if isinstance(adj.get("thresholds"), dict) else {}
+        dims = [k for k in ("c", "e", "tfb", "f")
+                if isinstance(before.get(k), (int, float)) and isinstance(after.get(k), (int, float))
+                and abs(float(after[k]) - float(before[k])) > 1e-9]
+        changed_at = _parse_at(adj.get("changedAt"))
+        if changed_at is None or not dims:
+            reviews.append({"status": "unusable", "changedAt": adj.get("changedAt"),
+                            "note": "缺少调整时间或没有任何维度真的变了：这条记录证明不了什么"})
+            continue
+        age = round((now - changed_at).total_seconds() / 86400.0, 2)
+        if age < REVIEW_AFTER_DAYS:
+            reviews.append({"status": "not-due", "changedAt": adj.get("changedAt"),
+                            "daysSince": age, "needDays": REVIEW_AFTER_DAYS,
+                            "note": "调整不足两周：现在评价只会评价噪声"})
+            continue
+        post = [h for h in hist if (_parse_at(h.get("at")) or changed_at) > changed_at]
+        if len(post) < POST_MIN_WEEKS:
+            reviews.append({"status": "insufficient-post", "changedAt": adj.get("changedAt"),
+                            "postWeeks": len(post), "needWeeks": POST_MIN_WEEKS,
+                            "note": "调整后观测不足两周：先攒数，别用一周的波动判一次调整的生死"})
+            continue
+        window = post[-POST_MIN_WEEKS:]
+        per: Dict[str, Any] = {}
+        for k in dims:
+            vals = [float(h[k]) for h in window if isinstance(h.get(k), (int, float))]
+            if not vals:
+                per[k] = {"status": "missing", "note": "这两周没有该维度实测值"}
+                continue
+            v = round(sum(vals) / len(vals), 4)
+            b, a = float(before[k]), float(after[k])
+            stricter = a > b if k in HIGHER_BETTER else a < b
+            if stricter:
+                st = "effective" if _passes(k, v, a) else (
+                    "marginal" if _passes(k, v, b) else "failed")
+            else:
+                st = "effective" if _passes(k, v, b) else (
+                    "marginal" if _passes(k, v, a) else "failed")
+            per[k] = {"status": st, "observed": v, "before": b, "after": a,
+                      "direction": "stricter" if stricter else "looser"}
+        stats = [x["status"] for x in per.values() if x["status"] != "missing"]
+        if not stats:
+            reviews.append({"status": "insufficient-post", "changedAt": adj.get("changedAt"),
+                            "dims": per, "note": "变化维度两周内都没有实测值：无法评价"})
+            continue
+        failed = [k for k, x in per.items() if x["status"] == "failed"]
+        looser_failed = [k for k in failed if per[k]["direction"] == "looser"]
+        if failed and looser_failed:
+            verdict = "rollback-needed"
+        elif failed:
+            verdict = "escalate"
+        elif "marginal" in stats:
+            verdict = "marginal"
+        else:
+            verdict = "effective"
+        rec: Dict[str, Any] = {"status": verdict, "changedAt": adj.get("changedAt"),
+                               "daysSince": age, "dims": per, "failed": failed,
+                               "windowWeeks": len(window)}
+        if verdict == "rollback-needed":
+            rec["rollbackTo"] = {k: per[k]["before"] for k in looser_failed if k in per}
+            rec["note"] = ("放宽后实测连新阈值都没守住（%s）：放宽只换来一次自由落体，回滚到旧阈值"
+                           % "、".join("%s=%.4f" % (k, per[k]["observed"]) for k in looser_failed))
+        elif verdict == "escalate":
+            rec["action"] = "停线 / 升级干预"
+            rec["note"] = ("收紧后实测仍在新阈值之外（%s）：阈值不是瓶颈，回滚会把刚暴露的问题盖回去——"
+                           "要停线或升级干预，不要动阈值"
+                           % "、".join("%s=%.4f" % (k, per[k]["observed"]) for k in failed))
+        elif verdict == "marginal":
+            rec["note"] = "实测落在新旧阈值之间：调整站得住但余量被吃掉了，继续观察，别急着再动"
+        else:
+            rec["note"] = "调整有效：放宽没让指标掉出旧标准 / 收紧已把指标推进到新标准内"
+        reviews.append(rec)
+
+    need = [r for r in reviews if r["status"] in ("rollback-needed", "escalate")]
+    short = [r for r in reviews if r["status"] == "insufficient-post"]
+    if need:
+        status = "rollback-needed" if any(r["status"] == "rollback-needed" for r in need) else "escalate"
+    elif short:
+        status = "insufficient-post"
+    elif any(r["status"] in ("log-corrupt", "unusable") for r in reviews):
+        status = "partial"
+    elif any(r["status"] == "marginal" for r in reviews):
+        status = "marginal"
+    elif any(r["status"] == "effective" for r in reviews):
+        status = "effective"
+    else:
+        status = "not-due"
+    return {"status": status, "reviews": reviews,
+            "rollbackCandidates": [r["changedAt"] for r in reviews if r["status"] == "rollback-needed"],
+            "escalations": [r["changedAt"] for r in reviews if r["status"] == "escalate"]}
+
+
+def rollback(project: Path, review: Dict[str, Any], note: str = "") -> Dict[str, Any]:
+    """撤销一次「放宽无效」的调整：把阈值写回该次的 `before`，并留档。
+
+    回滚不受 14 天冷却约束——那是防抖动的，回滚是纠错；但同样必须留档，
+    否则「为什么阈值又变回去了」两周后会变成一脚悬案。
+    """
+    cands = [r for r in review.get("reviews") or [] if r["status"] == "rollback-needed"]
+    if not cands:
+        return {"status": "nothing-to-rollback",
+                "note": "没有判为「放宽无效」的调整：收紧无效请升级干预，不要回滚"}
+    target = cands[-1]
+    log = _read_log(project)
+    src = next((a for a in reversed(log) if a.get("changedAt") == target["changedAt"]), None)
+    if src is None:
+        return {"status": "record-missing", "note": "日志里找不到这条调整的原始记录：不猜，手补"}
+    before = src.get("before") or {}
+    after = src.get("thresholds") or {}
+    dims = list(target["dims"].keys())
+    new_th = {k: (float(before[k]) if k in before else float(after[k])) for k in after}
+    csiv = project / ".csiv"
+    payload = {"schema": 1, "risk": src.get("risk"), "thresholds": new_th,
+               "before": dict(after), "changedAt": _now().strftime("%Y-%m-%dT%H:%M:%SZ"),
+               "basis": "回滚 %s 的调整：%s" % (target["changedAt"], target.get("note", "")),
+               "note": note, "status": "rollback", "appliedBy": "scripts/调参.py"}
+    tmp = csiv / "thresholds.json.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8", newline="\n")
+    bak = csiv / "thresholds.json.bak"
+    if (csiv / "thresholds.json").exists():
+        bak.write_bytes((csiv / "thresholds.json").read_bytes())
+    tmp.replace(csiv / "thresholds.json")
+    rec = {"status": "rollback", "changedAt": payload["changedAt"], "before": dict(after),
+           "thresholds": new_th, "basis": payload["basis"], "note": note,
+           "rolledBackAdjustment": target["changedAt"], "dims": dims}
+    _append_log(project, rec)
+    return {"status": "rolled-back", "path": str(csiv / "thresholds.json"),
+            "thresholds": new_th, "rolledBackAdjustment": target["changedAt"]}
+
+
 def apply_proposal(project: Path, prop: Dict[str, Any], note: str = "") -> Dict[str, Any]:
     """落盘：写 `.csiv/thresholds.json` 并把依据追加到最新一条历史的 `interventions`。"""
     if prop["status"] == "hold":
@@ -172,6 +394,12 @@ def apply_proposal(project: Path, prop: Dict[str, Any], note: str = "") -> Dict[
     if (csiv / "thresholds.json").exists():
         bak.write_bytes((csiv / "thresholds.json").read_bytes())
     tmp.replace(csiv / "thresholds.json")
+    # 追加调整日志：thresholds.json 只留当前值，旧的一次调整会被下一次覆盖，
+    # 而「调过几次、每次结果如何」正是复核要用的证据。
+    _append_log(project, {"schema": 1, "status": prop["status"], "risk": prop["risk"],
+                          "before": prop["before"], "thresholds": prop["after"],
+                          "changedAt": payload["changedAt"], "basis": prop["basis"],
+                          "note": note, "appliedBy": "scripts/调参.py"})
 
     # 干预记录进最新一条历史：没有它，两周后没人知道「为什么这个阈值和理论起点不一样」。
     try:
@@ -197,6 +425,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("project")
     ap.add_argument("--risk", default="b2b")
     ap.add_argument("--apply", action="store_true", help="落盘（受 14 天冷却约束）")
+    ap.add_argument("--review", action="store_true", help="评价历史调整（保留/回滚/升级）")
+    ap.add_argument("--rollback", action="store_true", help="撤销判为「放宽无效」的那次调整")
     ap.add_argument("--note", default="", help="本次调整的人话说明")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
@@ -205,6 +435,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(json.dumps({"status": "error", "reason": "项目根不存在: %s" % project},
                          ensure_ascii=False))
         return 2
+    if args.review or args.rollback:
+        rev = review_adjustments(project)
+        if args.rollback:
+            rev["rollback"] = rollback(project, rev, args.note)
+        print(json.dumps(rev, ensure_ascii=False, indent=None if args.json else 2))
+        if rev["status"] in ("rollback-needed", "escalate"):
+            return 3
+        if rev["status"] in ("insufficient-post", "metrics-corrupted"):
+            return 2
+        return 0
     prop = propose(project, args.risk)
     if args.apply:
         prop["apply"] = apply_proposal(project, prop, args.note)

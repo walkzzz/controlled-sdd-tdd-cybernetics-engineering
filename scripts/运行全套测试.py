@@ -1984,6 +1984,112 @@ def test_tune_thresholds():
         expected='insufficient-data / exit 2 / 不落盘',
         actual='%s exit=%s' % (o.get('status'), r['exit_code']))
 
+    # ADJ-006..010：调完要评价（v1.35.0）。阈值只改「判红判绿」，不改变 H，
+    # 所以评价逐维度比「调整后两周实测均值 vs 新旧阈值」，不能用 H 判。
+    def _tlog(proj, before, after, changed_at='2026-11-01T00:00:00Z'):
+        lines = [json.dumps({"schema": 1, "status": "relax", "risk": "b2b",
+                             "before": before, "thresholds": after,
+                             "changedAt": changed_at, "basis": "夹具"}, ensure_ascii=False)]
+        (proj / '.csiv').mkdir(parents=True, exist_ok=True)
+        (proj / '.csiv' / 'thresholds-log.jsonl').write_text("\n".join(lines) + "\n",
+                                                             encoding='utf-8', newline='\n')
+        _wj(proj / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b",
+                                                "thresholds": after, "before": before,
+                                                "changedAt": changed_at})
+
+    def _post(proj, rows):
+        _wj(proj / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": at, "week": wk, "H": 0.20, "band": "healthy",
+             "c": c, "e": 0.05, "tfb": 8.0, "f": 0.01} for at, wk, c in rows]})
+
+    B4 = {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02}
+    A4 = {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025}
+
+    # ADJ-006：放宽后实测仍达旧阈值 → effective（放宽没代价）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.86),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.88)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --json')
+        o = json.loads(r['stdout'])
+    rec('ADJ-006', '调参复核', '放宽后实测仍达旧阈值 -> effective（放宽没代价，退 0）',
+        r['exit_code'] == 0 and o['status'] == 'effective'
+        and o['reviews'][0]['dims']['c']['status'] == 'effective'
+        and o['reviews'][0]['dims']['c']['observed'] == 0.87,
+        {'status': o.get('status'), 'dims': o.get('reviews', [{}])[0].get('dims')},
+        expected='effective / c observed=0.87', actual=str(o.get('status')))
+
+    # ADJ-007：放宽后连新阈值都没守住 → rollback-needed 退 3；--rollback 写回旧阈值并留档
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.72),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.71)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --json')
+        o = json.loads(r['stdout'])
+        r2 = run(f'{PY} {q(tune)} {q(p)} --review --rollback --json')
+        o2 = json.loads(r2['stdout'])
+        tf = json.loads((p / '.csiv' / 'thresholds.json').read_text(encoding='utf-8'))
+        logn = len((p / '.csiv' / 'thresholds-log.jsonl').read_text(encoding='utf-8').strip().splitlines())
+    rec('ADJ-007', '调参复核', '放宽后连新阈值都没守住 -> rollback-needed 退 3，--rollback 写回旧阈值且留档',
+        r['exit_code'] == 3 and o['status'] == 'rollback-needed'
+        and o['reviews'][0]['rollbackTo'] == {'c': 0.80}
+        and o2['rollback']['status'] == 'rolled-back' and tf['thresholds']['c'] == 0.80
+        and tf.get('status') == 'rollback' and logn == 2,
+        {'exit': r['exit_code'], 'status': o.get('status'),
+         'rollbackTo': o['reviews'][0].get('rollbackTo'),
+         'after': o2.get('rollback', {}).get('status'), 'c_now': tf['thresholds']['c'], 'log': logn},
+        expected='exit 3 / rollbackTo c=0.80 / rolled-back / c=0.80',
+        actual='exit=%s %s c=%s' % (r['exit_code'], o.get('status'), tf['thresholds']['c']))
+
+    # ADJ-008：实测落在新旧阈值之间 → marginal（站得住但余量被吃掉），不算错，退 0
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.78),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.76)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --json')
+        o = json.loads(r['stdout'])
+    rec('ADJ-008', '调参复核', '实测落在新旧阈值之间 -> marginal（退 0，继续观察）',
+        r['exit_code'] == 0 and o['status'] == 'marginal'
+        and o['reviews'][0]['dims']['c']['status'] == 'marginal',
+        {'exit': r['exit_code'], 'status': o.get('status')},
+        expected='marginal / exit 0', actual='%s exit=%s' % (o.get('status'), r['exit_code']))
+
+    # ADJ-009：收紧后实测仍在新阈值之外 → escalate 退 3，且明确「不许回滚」
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, {"c": 0.85, "e": 0.06, "tfb": 8.0, "f": 0.015})
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.70),
+                  ("2026-11-15T00:00:00Z", "2026-W46", 0.72)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --json')
+        o = json.loads(r['stdout'])
+        r2 = run(f'{PY} {q(tune)} {q(p)} --review --rollback --json')
+        o2 = json.loads(r2['stdout'])
+    rec('ADJ-009', '调参复核', '收紧后实测仍在新阈值之外 -> escalate 退 3，回滚须被拒（不能把问题盖回去）',
+        r['exit_code'] == 3 and o['status'] == 'escalate'
+        and o['reviews'][0]['action'] == '停线 / 升级干预'
+        and o2['rollback']['status'] == 'nothing-to-rollback',
+        {'exit': r['exit_code'], 'status': o.get('status'),
+         'action': o['reviews'][0].get('action'), 'rollback': o2.get('rollback', {}).get('status')},
+        expected='escalate / exit 3 / nothing-to-rollback',
+        actual='%s %s' % (o.get('status'), o2.get('rollback', {}).get('status')))
+
+    # ADJ-010：调完只有一周观测 → insufficient-post 退 2（不拿一周波动判生死）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _tlog(p, B4, A4)
+        _post(p, [("2026-11-08T00:00:00Z", "2026-W45", 0.60)])
+        r = run(f'{PY} {q(tune)} {q(p)} --review --json')
+        o = json.loads(r['stdout'])
+    rec('ADJ-010', '调参复核', '调整后观测不足两周 -> insufficient-post 退 2',
+        r['exit_code'] == 2 and o['status'] == 'insufficient-post'
+        and o['reviews'][0]['needWeeks'] == 2,
+        {'exit': r['exit_code'], 'status': o.get('status'),
+         'postWeeks': o['reviews'][0].get('postWeeks')},
+        expected='insufficient-post / exit 2', actual='%s exit=%s' % (o.get('status'), r['exit_code']))
+
 
 def test_maturity_gate_fit():
     """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。
@@ -3007,8 +3113,13 @@ def test_theory_coverage():
     # 自备夹具：干净检出时 scripts/测试与证据/结果.json 不存在（它是易变证据、不入库）。
     d0 = tempfile.mkdtemp(prefix='csiv_cov_')
     res = _results_fixture(d0)
-    r = run(f'{PY} {q(cov)} --results {q(res)} --json')
-    out = json.loads(r['stdout']) if r['stdout'].strip().startswith('{') else {}
+    # 结果落文件再读，不走 stdout：`run()` 只保留尾部 12000 字符（防大输出撑爆内存），
+    # 而覆盖 JSON 随矩阵增长——v1.35.0 加了 ADJ-006..010 之后正好越过 12000，
+    # JSON 头被切掉，json.loads 失败 → COV-001/003 双双变红（实测 2026-12-26）。
+    # 截断是隐患不是小概率：凡是「把 JSON 从 stdout 捡回来」的地方，长度一涨就会静默失效。
+    covout = Path(d0) / 'cov.json'
+    r = run(f'{PY} {q(cov)} --results {q(res)} --json > {q(covout)}')
+    out = json.loads(covout.read_text(encoding='utf-8')) if covout.exists() else {}
     # COV-001 的结论要等本函数末尾再落：矩阵里的 GAPREG 由本函数后面的 AUD-009 钉住，
     # 先判就会把自己这条用例判成「未钉住」。这不是放水——AUD-009 跑完仍缺就照样红。
 
@@ -3127,8 +3238,8 @@ def test_theory_coverage():
     # 全部用例都已跑完（含 AUD-009）——夹具要**重写一次**再判：上面那份是函数开头拍的快照，
     # 里面还没有 AUD-009（GAPREG 这一行正是靠它钉住的）。
     res = _results_fixture(d0)
-    r = run(f'{PY} {q(cov)} --results {q(res)} --json')
-    out = json.loads(r['stdout']) if r['stdout'].strip().startswith('{') else {}
+    r = run(f'{PY} {q(cov)} --results {q(res)} --json > {q(covout)}')
+    out = json.loads(covout.read_text(encoding='utf-8')) if covout.exists() else {}
     rec('COV-001', '理论覆盖', '全部理论项都有 PASS 用例钉住，且实现文件都存在',
         r['exit_code'] == 0 and out.get('ok') is True and out.get('uncovered') == []
         and not out.get('danglingCases') and out.get('total', 0) >= 30,

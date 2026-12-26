@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.34.0
+  version: 1.35.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.34.0
+version: 1.35.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -320,6 +320,17 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 4. **留档**：调整同时追加到最新一条历史的 `interventions`——没它，两周后没人知道「为什么这个阈值和理论起点不一样」。
 
 核查一眼：`python3 scripts/调参.py <项目根> --risk b2b --json` 应给出 `status`（relax/tighten/hold）、`before`/`after`、`basis`；`度量.py` 输出里的 `thresholdSource.status=applied` 表示覆盖已生效。
+
+**调整之后要复核（`调参.py --review`，闭环后半段）**：只调不评等于开环发射器——调完没人验，放宽就会一路滑到「不红为止」。每次 `--apply` 同时追加一行到 `.csiv/thresholds-log.jsonl`（`thresholds.json` 只留当前值，旧调整会被覆盖，所以证据必须单独存）。两周后用**调整后两周的实测均值**逐维度比「新阈值 / 旧阈值」：
+
+| 结论 | 判据 | 下一步 |
+|---|---|---|
+| `effective` | 放宽后仍达**旧**阈值；或收紧后已达**新**阈值 | 保留 |
+| `marginal` | 实测落在新旧阈值之间 | 继续观察，别急着再动 |
+| `rollback-needed` | **放宽**后连**新**阈值都没守住 | `--rollback` 写回旧阈值（不受冷却约束，但留档） |
+| `escalate` | **收紧**后仍在新阈值之外 | 停线 / 升级干预——**不许回滚**，回滚等于把刚暴露的问题盖回去 |
+
+**不能拿 H 判调整效果**：H 是七维观测的函数，与阈值无关；阈值只改「判红判绿」。用 H 评价调参，逻辑上就问错了对象。调整后观测不足两周 → `insufficient-post` 退 2，不拿一周波动判一次调整的生死。
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 
