@@ -2091,6 +2091,90 @@ def test_tune_thresholds():
         expected='insufficient-post / exit 2', actual='%s exit=%s' % (o.get('status'), r['exit_code']))
 
 
+def test_patrol_tune_review():
+    """TNR-001..004：巡检必须主动问「上次调阈值管用没」，且分清「要动手」与「还不到时候」。
+
+    为什么必须进巡检：`调参.py --review` 再好，也得有人记得每周跑一次——没人记得，复核就等于不存在，
+    控制律③ 又会退回开环。但把复核整体塞进偏差同样有害：一调完就天天红，人会学会无视这一行。
+    所以四条分别钉住「无效→进偏差」「证据不足→只进脚注」「没调过→不报错也不报红」「收紧无效→升级而非回滚」。
+    """
+    pt = _load_script('巡检.py')
+
+    def _mk(p, before, after, changed_at, post):
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b",
+                                             "thresholds": after, "before": before,
+                                             "changedAt": changed_at})
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(
+            json.dumps({"schema": 1, "status": "relax", "risk": "b2b", "before": before,
+                        "thresholds": after, "changedAt": changed_at, "basis": "夹具"},
+                       ensure_ascii=False) + "\n", encoding='utf-8', newline='\n')
+        hist = [{"at": at, "week": wk, "H": 0.20, "band": "healthy",
+                 "c": c, "e": 0.05, "tfb": 8.0, "f": 0.01} for at, wk, c in post]
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": hist})
+
+    B4 = {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02}
+    A4 = {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025}
+
+    # TNR-001：放宽无效 → 进 findings（要动手），JSON 也带 rollbackCandidates
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, B4, A4, "2026-11-01T00:00:00Z",
+            [("2026-11-08T00:00:00Z", "2026-W45", 0.72),
+             ("2026-11-15T00:00:00Z", "2026-W46", 0.71)])
+        r = pt.inspect(p, 'b2b')
+        items = [f['item'] for f in r['findings']]
+        tr = r.get('tuneReview') or {}
+    rec('TNR-001', '巡检·调参复核', '放宽无效的调整进周报偏差（需回滚），不再靠人记得手跑 --review',
+        '阈值放宽无效需回滚' in items and tr.get('status') == 'rollback-needed'
+        and tr.get('rollbackCandidates') == ['2026-11-01T00:00:00Z'],
+        {'items': items, 'status': tr.get('status'), 'cands': tr.get('rollbackCandidates')},
+        expected='findings 含「阈值放宽无效需回滚」且 status=rollback-needed',
+        actual='%s / %s' % ('阈值放宽无效需回滚' in items, tr.get('status')))
+
+    # TNR-002：观测不足两周 → 只进脚注，不许进偏差（否则一调完就天天红）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, B4, A4, "2026-11-01T00:00:00Z", [("2026-11-08T00:00:00Z", "2026-W45", 0.70)])
+        r = pt.inspect(p, 'b2b')
+        items = [f['item'] for f in r['findings']]
+        notes = ' '.join((r.get('historyVerification') or {}).get('notes') or [])
+        tr = r.get('tuneReview') or {}
+    rec('TNR-002', '巡检·调参复核', '调整后观测不足两周只进脚注，不进偏差（复核不能变成噪声）',
+        not any('阈值' in x for x in items) and tr.get('status') == 'insufficient-post'
+        and '调整后观测' in notes,
+        {'items': items, 'status': tr.get('status'), 'notes': notes[:120]},
+        expected='findings 无阈值项 / status=insufficient-post / 脚注有点名',
+        actual=str(tr.get('status')))
+
+    # TNR-003：从没调过阈值 → no-adjustments，且巡检不崩、不虚报
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": [
+            {"at": "2026-11-15T00:00:00Z", "week": "2026-W46", "H": 0.20, "band": "healthy"}]})
+        r = pt.inspect(p, 'b2b')
+        items = [f['item'] for f in r['findings']]
+        tr = r.get('tuneReview') or {}
+    rec('TNR-003', '巡检·调参复核', '从未调过阈值 -> no-adjustments，巡检不崩也不虚报偏差',
+        tr.get('status') == 'no-adjustments' and not any('阈值' in x for x in items),
+        {'status': tr.get('status'), 'items': items},
+        expected='no-adjustments / 无阈值相关 findings', actual=str(tr.get('status')))
+
+    # TNR-004：收紧无效 → 进偏差且明确「升级，不许回滚」（回滚会把问题盖回去）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, B4, {"c": 0.85, "e": 0.06, "tfb": 8.0, "f": 0.015}, "2026-11-01T00:00:00Z",
+            [("2026-11-08T00:00:00Z", "2026-W45", 0.70),
+             ("2026-11-15T00:00:00Z", "2026-W46", 0.72)])
+        r = pt.inspect(p, 'b2b')
+        hit = next((f for f in r['findings'] if f['item'] == '阈值收紧无效需升级'), None)
+        tr = r.get('tuneReview') or {}
+    rec('TNR-004', '巡检·调参复核', '收紧无效 -> 偏差写「停线/升级、回滚等于盖问题」，不误报为回滚',
+        hit is not None and '回滚' in hit['detail'] and tr.get('status') == 'escalate'
+        and tr.get('escalations') == ['2026-11-01T00:00:00Z'],
+        {'hit': hit, 'status': tr.get('status'), 'escalations': tr.get('escalations')},
+        expected='escalate / 文案含「回滚等于盖问题」', actual=str(tr.get('status')))
+
+
 def test_maturity_gate_fit():
     """MAT-001..003：成熟度必须由证据判定，门禁强度必须与成熟度适配（定律 4）。
 
@@ -3246,7 +3330,7 @@ def test_theory_coverage():
         {'total': out.get('total'), 'covered': out.get('covered'),
          'uncovered': out.get('uncovered'),
          'results': '%s/%s' % (out.get('resultsPassed'), out.get('resultsTotal'))},
-        expected='49/49 覆盖、无悬空',
+        expected='50/50 覆盖、无悬空',
         actual=str(out.get('covered')) + '/' + str(out.get('total')))
     shutil.rmtree(d0, ignore_errors=True)
 
@@ -4203,6 +4287,7 @@ def main():
     test_gate_state()
     test_gate_effect()
     test_tune_thresholds()
+    test_patrol_tune_review()
     test_structure_and_wiring()
     test_patrol()
     test_loop_dynamics()

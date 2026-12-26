@@ -438,6 +438,42 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
          "a": "%d 次带 interventions 的调整" % tweaks, "auto": True},
     ]
 
+    # 阈值调整的复核（控制律③ 的闭环后半段）：没有人会记得每周手跑一次 `调参.py --review`，
+    # 所以巡检主动问一句「上次调阈值到底管用没」。两类结论分开放：
+    #   `rollback-needed` / `escalate` 进偏差（要动手）；`not-due` / `insufficient-post` / `marginal`
+    # 进脚注——否则一调完就天天红，人就学会无视这一行，等于把复核也变成噪声。
+    tune: Dict[str, Any] = {"status": "unavailable", "reviews": []}
+    try:
+        tune = _load("调参.py").review_adjustments(project)
+    except Exception as exc:                     # noqa: BLE001 - 复核失败不能带崩巡检
+        tune = {"status": "unavailable", "reason": str(exc), "reviews": []}
+    for rv in (tune.get("reviews") or []):
+        dims = rv.get("dims") or {}
+        what = "、".join("%s=%.4f（新阈值 %.4f）" % (k, v.get("observed"), v.get("after"))
+                         for k, v in dims.items() if v.get("status") == "failed") or "—"
+        if rv.get("status") == "rollback-needed":
+            findings.append({"item": "阈值放宽无效需回滚",
+                             "detail": "%s 那次放宽后实测连新阈值都没守住（%s）："
+                                       "`调参.py --review --rollback` 写回旧阈值"
+                                       % (rv.get("changedAt"), what),
+                             "basis": "控制律③：放宽无效即回滚（只调不评=开环）"})
+        elif rv.get("status") == "escalate":
+            findings.append({"item": "阈值收紧无效需升级",
+                             "detail": "%s 那次收紧后实测仍在新阈值之外（%s）：阈值不是瓶颈，"
+                                       "要停线/升级干预，回滚等于把问题盖回去" % (rv.get("changedAt"), what),
+                             "basis": "控制律③：收紧无效升级，不许回滚"})
+        elif rv.get("status") == "marginal":
+            history_note.append("阈值调整 %s 判 marginal（实测落在新旧阈值之间）：站得住但余量被吃掉，"
+                                "继续观察，别急着再动" % rv.get("changedAt"))
+        elif rv.get("status") == "insufficient-post":
+            history_note.append("阈值调整 %s 调整后观测 %s 周 < 2 周：暂不评价（不拿一周波动判生死）"
+                                % (rv.get("changedAt"), rv.get("postWeeks")))
+        elif rv.get("status") == "not-due":
+            history_note.append("阈值调整 %s 距今 %.1f 天 < 14 天：复核未到期"
+                                % (rv.get("changedAt"), float(rv.get("daysSince") or 0)))
+        elif rv.get("status") == "log-corrupt":
+            history_note.append("阈值调整日志有不可解析的行：这条调整无法复核，需手补")
+
     entries = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
     val_entries = [h for h in entries
                    if any(h.get(k) is not None for k, _, _ in SERIES)]
@@ -465,6 +501,11 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                     "entries": hv.get("entries"),
                                     "verified": hv.get("verified"),
                                     "notes": history_note},
+            "tuneReview": {"status": tune.get("status"),
+                           "reviews": [{k: v for k, v in rv.items() if k != "dims"}
+                                       for rv in (tune.get("reviews") or [])],
+                           "rollbackCandidates": tune.get("rollbackCandidates") or [],
+                           "escalations": tune.get("escalations") or []},
             "laws": laws, "quarantine": quar, "mutation": mutation,
             "trend": trend, "layersSource": layers_source,
             "nextStep": mat.get("nextStep")}
@@ -495,7 +536,18 @@ def render(r: Dict[str, Any]) -> str:
                 "insufficient-data": "从未拦截，命中率无分母"}.get(
                     ge.get("status"), "门禁统计不可用（%s）" % (ge.get("status") or "无"))
     L += ["", "成熟度：**%s**；门禁适配：%s；门禁有效性：%s"
-          % (r["maturity"]["level"], r["maturity"]["gate_fit"], eff_line), "",
+          % (r["maturity"]["level"], r["maturity"]["gate_fit"], eff_line)]
+    tr = r.get("tuneReview") or {}
+    tr_line = {"effective": "历史调整均有效（放宽没代价 / 收紧已见效）",
+               "marginal": "有调整判 marginal：站得住但余量被吃掉，继续观察",
+               "rollback-needed": "**有放宽无效的调整，需回滚**",
+               "escalate": "**有收紧无效的调整，需停线/升级**",
+               "insufficient-post": "调整后观测不足两周，暂不评价",
+               "not-due": "调整未满两周，复核未到期",
+               "no-adjustments": "从未调整过阈值（按档位起点判）",
+               "unavailable": "无法复核（%s）" % (tr.get("status") or "无")}.get(
+                   tr.get("status"), "复核状态未知（%s）" % (tr.get("status") or "无"))
+    L += ["阈值调整复核：%s" % tr_line, "",
           "## 结构（定律 2）", "",
           ("未提供分层统计，形状不判定。" if r["structure"].get("status") == "unmeasured" else
            ("分层统计已就位但没填数（%s）：形状不判定，回去把 count/minutes/asserts 填上。"

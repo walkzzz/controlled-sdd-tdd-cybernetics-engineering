@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-26T03:21:08Z",
+  "generated": "2026-12-26T03:34:02Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
@@ -8,10 +8,10 @@
     "assets/批准记录.md": "71db95eff041490e08d7343b3d24dcc79256cf7ccc7f6009b3879061bb6cac8c",
     "assets/持续集成示例.yml": "9b4c7d5b43973930a50ead6ca53e5c9c1eb400ae44846cef9636d66eb1f2d30c",
     "assets/接口契约.md": "74bbfbcba13d3fcab0b44d53147511f50c456e38cf61afcdd14e13e7593a6a48",
-    "assets/理论覆盖.json": "2c29c27b24cd93ddba8a492e38f11a5d5376ba2c2c32f582ed829a67ac3ffdf5",
+    "assets/理论覆盖.json": "376ea41d3cec82c05dc28e5cd0c9493891d0d2173bbf596468a38d1bb78612db",
     "assets/验证矩阵.md": "b2789caa936cba163d83a9481dc9c5fb837346724cb73d3c1de29deca86f2e9e",
     "evals/adversarial-cases.md": "2c6f8924ca1aa1837873032b0d842e623ccab6b2eea0e2c25202cdcc384681a4",
-    "README.md": "481dd38d7cbda35097ae713517e7fc392f93841456cfba3821f4f0c0858f7695",
+    "README.md": "ecca9d64d8de7d104dc6ba13d71948b949f6a533c177c418f967c30c5279b5a4",
     "references/bdd-craft.md": "b29a7e6d28488e12f56ec85e1d01f32630aae6fe8507e2208c8fa66eb57ba5e3",
     "references/evidence-and-commands.md": "a8a752bd2fc6bcbde805ad50f21437702c4dafc880658ddf54ea054d71517660",
     "references/maturity-and-evals.md": "19b111f196a2d1b0ca5e1c1ecede6bb9b86d78fe0f9b96b7db242bf0756cd5d8",
@@ -38,7 +38,7 @@
     "scripts/变异.py": "ba14d97e2eb9f8b26226208fc700d213cceac4b8d1885c29e3c73a86b946dd5a",
     "scripts/命令行.py": "ef5f2796b99c29d24fbfea44f7e400f03b5d6863b490b9f75ac6091d3832e81d",
     "scripts/失效诊断.py": "dc89e960aa5c370fc18c6c86628d72c4f42cac0fd0f874ecbdb18206388a3a10",
-    "scripts/巡检.py": "98d94fb84e5aba4f56d6087deba0c4e261d04e5b91dc3aad299ef1ba5294fc4e",
+    "scripts/巡检.py": "b608003c7c08bb293001fe181111a8087cad64685f5f199bf37d11c7e2a09557",
     "scripts/度量.py": "d3d33697e8fe98acd56c8ebb95e4978ed7dc68daac155394e1678fef616557c0",
     "scripts/度量门.py": "6c23f6a578f873c52355cca7154e9d2f1d43e9819fa1770828b65c11ec8dd2f5",
     "scripts/成熟度.py": "306361496e1a6eb2c3e1edcbecd749cad5a96d2ae8d887d769eb5139b4689e57",
@@ -52,10 +52,10 @@
     "scripts/补字段.py": "a073940015edefeb1af6d29afc470adc0399ebd3297269796f1736df98c0e7a1",
     "scripts/记录问题.py": "52b872d4a27b2da3581a4a79573a270cf9fbe41626f6e58d622e7a1de620b508",
     "scripts/调参.py": "539b6793c254c3c198cb9595931924119059d12454251ba9bd2c977e12181ec8",
-    "scripts/运行全套测试.py": "34e005893dda0b95eeaa60c2ebbee1db4a54dcd6c774de5cf1feb6906d9a2625",
+    "scripts/运行全套测试.py": "1669aac7eabe86dc0d845b6d6083239fa066a7160a416c3a801d3587f89e0a48",
     "scripts/采集.py": "43e9ef8f0e233c88eebacf28a38bd586938323ff93da244d5bacd35217c5fd68",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
-    "SKILL.md": "53f3c0e69368c65fa82fe6cd1c371341226280004adace8687e422d90880241d",
-    "变更记录.md": "ba287341336980745175d8f6265ca06a1420f045bd3c9b2333d717c55cd4d738"
+    "SKILL.md": "add9e7ac31d9e6af0a63284dbb929a0cd8d68b4df7fbfd686add9b79b4daab38",
+    "变更记录.md": "cda6f9ffc764494f0f4922cb0f05f641c4797bd13a06975e6fc42bbbc73751d6"
   }
 }

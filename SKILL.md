@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.35.0
+  version: 1.36.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.35.0
+version: 1.36.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -331,6 +331,14 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 | `escalate` | **收紧**后仍在新阈值之外 | 停线 / 升级干预——**不许回滚**，回滚等于把刚暴露的问题盖回去 |
 
 **不能拿 H 判调整效果**：H 是七维观测的函数，与阈值无关；阈值只改「判红判绿」。用 H 评价调参，逻辑上就问错了对象。调整后观测不足两周 → `insufficient-post` 退 2，不拿一周波动判一次调整的生死。
+
+**复核要有入口，不能靠记性（`巡检.py` 周报）**：`--review` 再好，也得有人每周记得跑。所以 `巡检.py` 主动调 `review_adjustments()`，但结论分两类落——否则一调完就天天红，这一行就会被人学会无视：
+
+- `rollback-needed` / `escalate` → **进偏差**，周报直接写「阈值放宽无效需回滚」或「阈值收紧无效需升级（回滚等于把问题盖回去）」。
+- `marginal` / `insufficient-post` / `not-due` / `log-corrupt` → **只进证据脚注**，不进偏差。
+- 从没调过 → `no-adjustments`，周报写明「按档位起点判」，不虚报偏差、也不崩。
+
+JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations}`。
 
 **每周五问（周报固定栏）**：本周缺陷是否都已沉淀为回归用例？有无未完成 RCA 的 P0/P1？用例变更是否伴随断言调整而非只更新快照？Flaky 隔离区是否超 5%？本周阈值/规范变更是否记录了依据？
 
