@@ -203,6 +203,29 @@ def scope_report(project: Path, pattern: str, cmd: str) -> Optional[Dict[str, An
             "restricted": restricted, "hint": hint}
 
 
+def append_history(csiv: Path, out: Dict[str, Any]) -> Path:
+    """把一次运行追加到 `.csiv/变异.jsonl`（一条一行），返回路径。
+
+    为什么要有历史：`MS` 的用途是**趋势**（理论 §6.4：单点数字没有意义，分母小的时候
+    100% 也不说明断言硬），而 `--write` 只覆盖 `.csiv/变异.json` —— 上一轮的落点被下一轮
+    盖掉，趋势永远只有最新一个点。2026-12-27 实测：连跑五轮（ops/util、ops/pool、
+    core/shape、tensor/view、optim/scheduler），每一轮都把前一轮的数字冲掉，只有 `at`
+    字段留在回话里。
+    追加而不是重写：历史是可核对的证据，删改它等价于改结论。
+    """
+    csiv.mkdir(parents=True, exist_ok=True)
+    p = csiv / "变异.jsonl"
+    row = {k: out.get(k) for k in ("at", "pattern", "cmd", "candidates", "sampled",
+                                   "killed", "survived", "invalid", "MS", "status") if k in out}
+    scope = out.get("scope") or {}
+    row["package"] = scope.get("package")
+    row["restricted"] = scope.get("restricted")
+    row["survivorLines"] = [s.get("line") for s in out.get("survivors") or []]
+    with p.open("a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return p
+
+
 def clear_pycache(root: Path) -> int:
     """删掉副本里的字节码缓存，返回删了几个目录。
 
@@ -343,7 +366,7 @@ def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
 
 
 def _selftest() -> int:
-    """自检口径自报的四个分支：整仓 / `-p` 本包且有消费方 / `-p` 别的包 / 跨多包。
+    """自检口径自报与历史的五个分支：整仓 / `-p` 本包且有消费方 / `-p` 别的包 / 跨多包 / 追加历史。
 
     夹具是临时目录里手搭的最小 MoonBit 工程（`moon.mod` + 两个包 + 一个 `_build` 副本），
     不依赖 torch.mbt 这种真实项目——否则「口径判断对」会与「项目正好长这样」绑死。
@@ -385,7 +408,24 @@ def _selftest() -> int:
         single = scope_report(root, "beta/core.mbt", "moon test") or {}
         if single.get("consumers") != ["alpha"]:
             failures.append("consumers 期望 ['alpha']，实得 %s" % (single.get("consumers"),))
-    print(json.dumps({"status": "ok" if not failures else "fail", "cases": 5,
+        # 历史是追加的：两次 append 必须留两行，且每行都能解析回同一条 MS
+        csiv = root / ".csiv"
+        for ms, line in ((1.0, 69), (0.5, 132)):
+            append_history(csiv, {"at": "t", "pattern": "beta/core.mbt", "cmd": "moon test",
+                                  "killed": 1, "survived": 1, "MS": ms, "status": "ok",
+                                  "scope": {"package": "demo/mod/beta", "restricted": False},
+                                  "survivors": [{"line": line}]})
+        rows = (csiv / "变异.jsonl").read_text(encoding="utf-8").splitlines()
+        if len(rows) != 2:
+            failures.append("变异.jsonl 期望 2 行，实得 %d 行" % len(rows))
+        else:
+            parsed = [json.loads(r) for r in rows]
+            if [r.get("MS") for r in parsed] != [1.0, 0.5]:
+                failures.append("变异.jsonl 的 MS 序列期望 [1.0, 0.5]，实得 %s"
+                                % ([r.get("MS") for r in parsed],))
+            if [r.get("survivorLines") for r in parsed] != [[69], [132]]:
+                failures.append("变异.jsonl 的 survivorLines 没按轮落到各自那行")
+    print(json.dumps({"status": "ok" if not failures else "fail", "cases": 8,
                       "failures": failures}, ensure_ascii=False))
     return 0 if not failures else 3
 
@@ -419,6 +459,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps(out, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
         out["written"] = str(p)
+        out["history"] = str(append_history(project / ".csiv", out))
     print(json.dumps(out, ensure_ascii=False))
     if out.get("status") == "ok":
         return 0

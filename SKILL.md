@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.49.0
+  version: 1.50.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.49.0
+version: 1.50.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -265,7 +265,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 
 **M5 的通路**：自适应证据来自 `.csiv/metrics.json` 里带 `interventions` 的记录，所以改阈值/规则时必须写进去——`python3 scripts/度量.py <项目根> --input 观测.json --write --intervention "cΔ 阈值 75→80，依据控制律②"`。不记干预，`成熟度.py` 看到的 `adaptiveEvidence` 永远是 false，M5 在结构上不可达。
 
-**变异测试（定律 3 的充分性）**：`python3 scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q" [--max 20] [--write]` 得到 MS = killed ÷ (killed + survived)。三条纪律：**绝不在项目里动手**（整棵树复制到临时目录，在副本上改、在副本上跑，崩了也不留变异代码）、**基线必须绿**（原始代码上用例就没过时拒答退 2——否则每个变异都「被杀」，MS 假性 100%）、**语法不成立的变异记 invalid 不进分母**。有 `.csiv/变异.json` 时，巡检的定律 3 体检会直接用它判充分性：cΔ 0.90 + 断言密度 3.0 也可能因为 MS 0.30 被判「不成立」——覆盖率达标而注错仍绿，说明断言没盯住。
+**变异测试（定律 3 的充分性）**：`python3 scripts/变异.py <项目根> --files "src/**/*.py" --cmd "python -m unittest -q" [--max 20] [--write]` 得到 MS = killed ÷ (killed + survived)。三条纪律：**绝不在项目里动手**（整棵树复制到临时目录，在副本上改、在副本上跑，崩了也不留变异代码）、**基线必须绿**（原始代码上用例就没过时拒答退 2——否则每个变异都「被杀」，MS 假性 100%）、**语法不成立的变异记 invalid 不进分母**。有 `.csiv/变异.json` 时，巡检的定律 3 体检会直接用它判充分性：cΔ 0.90 + 断言密度 3.0 也可能因为 MS 0.30 被判「不成立」——覆盖率达标而注错仍绿，说明断言没盯住。**MS 是趋势，所以 `--write` 同时追加一行到 `.csiv/变异.jsonl`（不改不删，一轮一行：`at` / `pattern` / `cmd` / `K/S/I` / `MS` / `package` / `restricted` / `survivorLines`）**——此前只覆盖 `变异.json`，上一轮的落点被下一轮冲掉，趋势永远只剩最新一个点。读历史用 `tail`/`jq`，报告里引用趋势时必须指出是哪几行。
 
 非 Python 项目用 `--syntax-cmd` 把「变异后还编不编得过」外包给项目自己的检查器（非 0 判 invalid、不进分母）：`--cmd "moon test --target wasm" --syntax-cmd "moon check --target wasm"`（Go 用 `go build ./...`、TS 用 `tsc --noEmit`）。三条实测坑，都在 v1.27.0 修掉并配了用例：**注释行不是变异点**（`/// - 返回…` 被当成变异点 → 必然存活 → MS 假性 0，MUT-007）、**字符串字面量里的算符不是变异点**（改 `"a + b"` 无行为变化、改消息拼接只会 invalid，都在稀释分母，MUT-008）、**分母太小不许冒充结论**（有效变异 <5 时输出 `smallSample`，MS 只作趋势，MUT-006）。真 MoonBit 项目实测：`cann.mbt` 的 `core/*.mbt` → 11 候选、采样 8、killed 2、invalid 6、MS=1.0，带 `smallSample`。
 
