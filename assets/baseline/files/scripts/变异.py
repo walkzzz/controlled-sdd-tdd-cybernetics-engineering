@@ -136,6 +136,73 @@ def _load_module(name: str):
 
 
 
+def _module_name(project: Path) -> Optional[str]:
+    mod = project / "moon.mod"
+    if not mod.is_file():
+        return None
+    try:
+        text = mod.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', text)
+    return m.group(1) if m else None
+
+
+def scope_report(project: Path, pattern: str, cmd: str) -> Optional[Dict[str, Any]]:
+    """变异落在一个包上时，`--cmd` 是不是也只跑这个包的用例？
+
+    实测（2026-12-26，torch.mbt 的 `tensor/view.mbt`）：第 277 行 `chunk * t.shape[0]`
+    的 `*`→`/`，在 `--cmd "moon test -p walkzzz/torch/tensor"` 下 **survived**，
+    换成 `-p walkzzz/torch/ops` 立刻 **killed**——盯住这一行的两条断言都在 ops 包里。
+    反方向同样成立：同一个文件在 ops 口径下 MS 0.625、在 tensor 口径下 MS 0.875，
+    两个数字都不是这个文件的 MS，只是各自口径的 MS。
+
+    所以口径必须随结论一起报：survivor 先问「我的命令跑到了谁」，再问「断言是不是真的弱」。
+    """
+    module = _module_name(project)
+    if not module:
+        return None
+    pkgs = set()
+    for f in project.glob(pattern):
+        if any(p in SKIP_DIRS for p in f.parts):
+            continue
+        d = f.parent
+        if (d / "moon.pkg").is_file():
+            pkgs.add(d.relative_to(project).as_posix())
+    if not pkgs:
+        return None
+    if len(pkgs) > 1:
+        return {"packages": sorted(pkgs), "restricted": False, "hint": None}
+    pkg = pkgs.pop()
+    import_path = "%s/%s" % (module, pkg)
+    consumers: List[str] = []
+    for pkgfile in project.glob("*/moon.pkg"):
+        owner = pkgfile.parent.relative_to(project).as_posix()
+        if owner == pkg:
+            continue
+        try:
+            text = pkgfile.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if '"%s"' % import_path in text:
+            consumers.append(owner)
+    pflags = re.findall(r"-p\s+([^\s]+)", cmd)
+    restricted = any(p == import_path for p in pflags)
+    hint = None
+    if restricted and consumers:
+        hint = ("--cmd 只跑 %s 自己的用例，但 %s 还被 %s 引用：这些包里的断言看不见本次变异，"
+                "survivor 可能只是口径产物，MS 也只是这个口径的 MS。要结论就换最宽的口径复跑"
+                "（整仓用例），并在报告里写清跑了谁。"
+                % (import_path, import_path, "、".join(sorted(consumers))))
+    elif pflags and not restricted:
+        restricted = True
+        hint = ("--cmd 的 -p 指的是 %s，被变异的 %s 自己的用例没跑：两边都看不见的地方照样算"
+                "「存活」。口径与变异对象必须对得上，否则 MS 既不是上界也不是下界。"
+                % ("、".join(sorted(set(pflags))), import_path))
+    return {"package": import_path, "consumers": sorted(consumers),
+            "restricted": restricted, "hint": hint}
+
+
 def clear_pycache(root: Path) -> int:
     """删掉副本里的字节码缓存，返回删了几个目录。
 
@@ -159,6 +226,7 @@ def clear_pycache(root: Path) -> int:
 
 def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
                 seed: Optional[int] = None, syntax_cmd: Optional[str] = None) -> Dict[str, Any]:
+    scope = scope_report(project, pattern, cmd)
     cands = iter_candidates(project, pattern)
     if not cands:
         return {"status": "insufficient-data",
@@ -254,6 +322,8 @@ def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
                            "valid": valid, "MS": ms, "threshold": MS_THRESHOLD,
                            "survivors": [r for r in results if r["verdict"] == "survived"][:10],
                            "results": results}
+    if scope:
+        out["scope"] = scope
     # 分母太小就别让 MS 冒充结论：MS=1.0 可能只是「2 个变异都死了」，
     # 这既不能说断言硬，也不该拿去做门禁证据（理论 §6.4 要的是趋势，不是单点）。
     if ms is not None and valid < MIN_VALID:
@@ -272,8 +342,59 @@ def run_mutants(project: Path, pattern: str, cmd: str, limit: int, timeout: int,
     return out
 
 
+def _selftest() -> int:
+    """自检口径自报的四个分支：整仓 / `-p` 本包且有消费方 / `-p` 别的包 / 跨多包。
+
+    夹具是临时目录里手搭的最小 MoonBit 工程（`moon.mod` + 两个包 + 一个 `_build` 副本），
+    不依赖 torch.mbt 这种真实项目——否则「口径判断对」会与「项目正好长这样」绑死。
+    最后一个分支同时验 `SKIP_DIRS`：`*/core.mbt` 会匹配到 `_build/*/core.mbt`，
+    若构建产物被当成包，多包分支就退化成单包，这条会红。
+    """
+    failures: List[str] = []
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        (root / "moon.mod").write_text('name = "demo/mod"\n', encoding="utf-8")
+        for pkg, deps in (("alpha", ['"demo/mod/beta"']), ("beta", [])):
+            p = root / pkg
+            p.mkdir()
+            body = "import {\n  %s\n}\n" % ",\n  ".join(deps) if deps else "import {\n}\n"
+            (p / "moon.pkg").write_text(body, encoding="utf-8")
+            (p / "core.mbt").write_text("fn f() -> Int { 1 + 2 }\n", encoding="utf-8")
+            (root / "_build" / pkg).mkdir(parents=True)
+            (root / "_build" / pkg / "core.mbt").write_text("fn f() -> Int { 1 + 2 }\n", encoding="utf-8")
+        cases: List[Tuple[str, str, bool, Optional[str]]] = [
+            ("beta/core.mbt", "moon test --target native", False, None),
+            ("beta/core.mbt", "moon test -p demo/mod/beta", True, "只跑"),
+            ("beta/core.mbt", "moon test -p demo/mod/alpha", True, "-p 指的是"),
+            ("*/core.mbt", "moon test -p demo/mod/beta", False, None),
+        ]
+        for pattern, cmd, want_restricted, want_hint in cases:
+            got = scope_report(root, pattern, cmd)
+            if got is None:
+                failures.append("%s | %s -> scope 为 None" % (pattern, cmd))
+                continue
+            if bool(got.get("restricted")) != want_restricted:
+                failures.append("%s | %s -> restricted=%s，期望 %s"
+                                % (pattern, cmd, got.get("restricted"), want_restricted))
+            hint = got.get("hint")
+            if want_hint is None and hint is not None:
+                failures.append("%s | %s -> 不该有 hint，却给了：%s" % (pattern, cmd, hint))
+            if want_hint is not None and (hint is None or want_hint not in hint):
+                failures.append("%s | %s -> hint 里没有「%s」：%s" % (pattern, cmd, want_hint, hint))
+        # 单包且无 `-p`：consumers 必须是 alpha（beta 被引用），否则报告读不出「谁看不见」
+        single = scope_report(root, "beta/core.mbt", "moon test") or {}
+        if single.get("consumers") != ["alpha"]:
+            failures.append("consumers 期望 ['alpha']，实得 %s" % (single.get("consumers"),))
+    print(json.dumps({"status": "ok" if not failures else "fail", "cases": 5,
+                      "failures": failures}, ensure_ascii=False))
+    return 0 if not failures else 3
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     _utf8_stdio()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--selftest" in argv:
+        return _selftest()
     ap = argparse.ArgumentParser(description="变异测试：注入语义变化看用例是否失败（定律 3 的充分性）")
     ap.add_argument("project")
     ap.add_argument("--files", default="**/*.py", help="要变异的文件通配（相对项目根）")

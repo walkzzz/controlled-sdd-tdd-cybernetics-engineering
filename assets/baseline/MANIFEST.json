@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-27T01:41:39Z",
+  "generated": "2026-12-27T02:46:05Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/ratchet-baseline.json": "e3d2d3dd06615a6cedb2ee7f6b9ac38998f4674739f66d52a82aaeea081786ba",
@@ -39,7 +39,7 @@
     "scripts/sync_publish.py": "ab55c390d746c2178ad1af54e532e1cd790bd2c111ee7962a142ea1f48c90255",
     "scripts/事后复盘.py": "f87dc29a9d61bb24c55a2d13763084b2ca486a211fecb52dcc1328cff490ee5c",
     "scripts/关闭问题.py": "ebf7ce967f3a341e5b9ee42952c26f03f2bfb5bb493908944b2408a597b44f94",
-    "scripts/变异.py": "ba14d97e2eb9f8b26226208fc700d213cceac4b8d1885c29e3c73a86b946dd5a",
+    "scripts/变异.py": "90d824890a63d973588d461cd265f56864bd3371dc242d66abfdf104139a1895",
     "scripts/命令行.py": "ef5f2796b99c29d24fbfea44f7e400f03b5d6863b490b9f75ac6091d3832e81d",
     "scripts/失效诊断.py": "dc89e960aa5c370fc18c6c86628d72c4f42cac0fd0f874ecbdb18206388a3a10",
     "scripts/巡检.py": "18bfb9bce8cd561ba4658f46ad11affd13c577a0e9b74e9fdfc40c843ff98fad",
@@ -60,7 +60,7 @@
     "scripts/运行全套测试.py": "d61b53a229f9d32d5c3ff3751f254a8fa7abe92d0ec7019f282208a095d752a6",
     "scripts/采集.py": "43e9ef8f0e233c88eebacf28a38bd586938323ff93da244d5bacd35217c5fd68",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
-    "SKILL.md": "7333e4688a06b5b1ebf9bddf27bc3c1bfe8e8097ab013eda4843464c006b3924",
-    "变更记录.md": "6881ecf2878aeb88011ba142081f0b21dd090eafb5d616922c1ece0a2827f04a"
+    "SKILL.md": "06194efc5ec6dcfb99eb5e83ed03b1cc8370cc3b2a1d616bf8882bd4a26b85ef",
+    "变更记录.md": "300ba1db92c1111fed10cb7818d713f364d4aacc9ce77c748ef926e6026580b9"
   }
 }
