@@ -1,7 +1,8 @@
 {
-  "generated": "2026-12-27T01:22:09Z",
+  "generated": "2026-12-27T01:27:29Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
+    "assets/ratchet-baseline.json": "e3d2d3dd06615a6cedb2ee7f6b9ac38998f4674739f66d52a82aaeea081786ba",
     "assets/state.json": "ca3d163bab055381827226140568f3bef7eaac187cebd76878e0b63e9e442356",
     "assets/回滚方案.md": "8dea2ac96c15dcabefbd76878d3647a79708d99af6e83e14fe1e4688911f2435",
     "assets/威胁模型.md": "2ee0b0fe41b5d46740f63a3fbb8a488c0bb3c0514bc479ef88c2b74128dd74d4",
@@ -16,6 +17,7 @@
     "references/evidence-and-commands.md": "a8a752bd2fc6bcbde805ad50f21437702c4dafc880658ddf54ea054d71517660",
     "references/judgement-strength.md": "12e8769ed54317509cc1e4291a022fa2402abb4bdbd8bb7e19c89df426307591",
     "references/maturity-and-evals.md": "19b111f196a2d1b0ca5e1c1ecede6bb9b86d78fe0f9b96b7db242bf0756cd5d8",
+    "references/rule-ownership.md": "6a04829652800275bff562ef2d64f9a930c545398bcb827621693919a8d68be3",
     "references/sdd-craft.md": "e4492008205e104cdd45d8bf03748039fafc8662e64c1cfd69a4d6017891a413",
     "references/security-boundaries.md": "c70df5ec6f76514efc41ca73a8b32ecca34b3d99ff79acf0675f6e0d921aba08",
     "references/system-theory.md": "8b2b0bcc51a3ca49a3d9382f5f7a57124b8917fc4e735b2e8abcf8186a335cea",
@@ -25,6 +27,7 @@
     "references/workflow.md": "f30bbbdc0186d68c0b3934f5bb8991c81c4284e5e4b00cd30e07388bc5cee1f8",
     "references/经验库.md": "2c1160916c547693a7270e4c13b35bd7ad848ab7bc848f3f8b2b8aaf5e199c44",
     "references/缺口清单.md": "aa04426c1f74348005719128a0cabc5e38c010ad4db2d2f87923945c7b8d164a",
+    "scripts/check_ratchet.py": "08a6539d8fc734a3e07448a30bb930a080f8e4ec9686a70db6caa14ad3161427",
     "scripts/check_state_commands.py": "9e1eef74d49a1c9d62f77289e0f8b4e16a5a4d4b4c37971c34e36c4a94ad435d",
     "scripts/check_traceability.py": "29cae4a4f69a574e7282626f869247bfcda3e0b9ec11be7697ca07a41677b11f",
     "scripts/collect_evidence.sh": "4e2cc1fda90754913a369dd7a84a0bf055d317fe3e06a01561a5b4358813c1c3",
@@ -56,7 +59,7 @@
     "scripts/运行全套测试.py": "d61b53a229f9d32d5c3ff3751f254a8fa7abe92d0ec7019f282208a095d752a6",
     "scripts/采集.py": "43e9ef8f0e233c88eebacf28a38bd586938323ff93da244d5bacd35217c5fd68",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
-    "SKILL.md": "581477c60b8a58e26ccfdc33b03c56f9c797d6c40e508d950cd9b98c5803d958",
-    "变更记录.md": "a33ca14171c082521a722bdc99aeddc92e2ec838714bb1c22c25119ffe10e481"
+    "SKILL.md": "ad1026bdce61178b3dc2481303b8ca89fa7868b5f90ab41598d273f87db5e55c",
+    "变更记录.md": "b3f78e90b5a41f4f17846eb0b7abdcab3812cab5a34672c7b84a99aa8d67099a"
   }
 }

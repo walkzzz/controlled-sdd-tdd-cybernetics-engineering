@@ -27,3 +27,24 @@ if [ "$rc" -ne 0 ]; then
 fi
 
 echo "pre-commit: 基线一致 -> $out"
+
+# 文档棘轮：模糊承诺与死行号只许降（来源 blood 的 ratchet-diff；做法见 references/rule-ownership.md §3）。
+# 数字真降了要 --fix 收紧，否则下次还能涨回去；真需要抬高就 --fix --reason 留史。
+if [ -f scripts/check_ratchet.py ]; then
+  py=$(command -v python3 || command -v python || true)
+  if [ -n "$py" ]; then
+    set +e
+    rroute=$("$py" scripts/check_ratchet.py 2>&1)
+    rrc=$?
+    set -e
+    if [ "$rrc" -ne 0 ]; then
+      echo "$rroute" >&2
+      echo "" >&2
+      echo "pre-commit 拒绝提交：文档棘轮被抬高（rc=$rrc）。" >&2
+      echo "  首选：删掉新增的模糊承诺或死行号。" >&2
+      echo "  确属必要：\"$py\" scripts/check_ratchet.py --fix --reason \"为什么必须变多\"" >&2
+      exit 1
+    fi
+    echo "pre-commit: 文档棘轮未抬高 -> $rroute"
+  fi
+fi

@@ -1,0 +1,22 @@
+{
+  "generated": "2026-12-27T01:25:49Z",
+  "linerefFiles": {},
+  "linerefTotal": 0,
+  "markerFiles": {
+    "SKILL.md": 3,
+    "references/judgement-strength.md": 1
+  },
+  "markerTotal": 4,
+  "note": "文档棘轮基线：模糊承诺与死行号只许降。由 scripts/check_ratchet.py --fix 维护。",
+  "raises": [
+    {
+      "at": "2026-12-27T01:25:49Z",
+      "file": "<all>",
+      "from": 0,
+      "kind": "init",
+      "reason": "首次建立基线：当前值即起点",
+      "to": 4
+    }
+  ],
+  "schema": 1
+}
