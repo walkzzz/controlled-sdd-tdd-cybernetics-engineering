@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-27T01:30:20Z",
+  "generated": "2026-12-27T01:36:24Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/ratchet-baseline.json": "e3d2d3dd06615a6cedb2ee7f6b9ac38998f4674739f66d52a82aaeea081786ba",
@@ -31,7 +31,7 @@
     "scripts/check_state_commands.py": "9e1eef74d49a1c9d62f77289e0f8b4e16a5a4d4b4c37971c34e36c4a94ad435d",
     "scripts/check_traceability.py": "29cae4a4f69a574e7282626f869247bfcda3e0b9ec11be7697ca07a41677b11f",
     "scripts/collect_evidence.sh": "4e2cc1fda90754913a369dd7a84a0bf055d317fe3e06a01561a5b4358813c1c3",
-    "scripts/doctor.sh": "a291f6571c4220007550a5746992ab900680fc2eb15760ccc895ad808b68fa2e",
+    "scripts/doctor.sh": "dd8171e51d34ca827611d8a7bda7bfcb8e73516ca90fcf0e735fb2086edbc791",
     "scripts/gate.sh": "f9fc7baf79382e021333354a337bd321b6efb0b881ee214edf555ff5603496f4",
     "scripts/heal.sh": "fd260d5426c427ccc1278e4e11490797dd43c977a5bdbda24c69e4e5e37a090f",
     "scripts/preflight.sh": "22b58a3d69896ae0f492337e3dd06a0457d21987f40684dcbd97929de326ce3d",
@@ -59,7 +59,7 @@
     "scripts/运行全套测试.py": "d61b53a229f9d32d5c3ff3751f254a8fa7abe92d0ec7019f282208a095d752a6",
     "scripts/采集.py": "43e9ef8f0e233c88eebacf28a38bd586938323ff93da244d5bacd35217c5fd68",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
-    "SKILL.md": "ad1026bdce61178b3dc2481303b8ca89fa7868b5f90ab41598d273f87db5e55c",
-    "变更记录.md": "7ecc9de947561906fce8fd86b49d37b71115503ed83e749e96a68e761a77e69a"
+    "SKILL.md": "2e58e312d702a0b5c44c549c57f651a24a65108e301907badfc96b0f8772919a",
+    "变更记录.md": "c0d768b2bc1aa23d8d07e535773f32a4c8e164266e080eee6827bbe6c791f85c"
   }
 }
