@@ -7,10 +7,10 @@ summary: 把 SDD 规格、TDD 与工程控制论融合为按风险裁剪、以�
 tags: [sdd, tdd, engineering-cybernetics, controlled-engineering, agent]
 allowed-tools: Read Write Edit Glob Grep Bash Task
 metadata:
-  version: 1.45.0
+  version: 1.46.0
   model: CSIV
   theory: "SDD（前馈设定）+ TDD（短环误差反馈）+ 钱学森工程控制论（多层闭环治理）"
-version: 1.45.0
+version: 1.46.0
 ---
 
 # 受控规格—实现—验证工程（CSIV）
@@ -124,6 +124,7 @@ doctor 校验：python3/bash 可用、Skill 脚本与模板齐全、`state.json`
 9. **数要有人用（L2 必须接到 L3）**：项目有 `.csiv/state.json.gate_mode` 时，`gate.sh` 必须由 `度量门.py` 消费 H；`block` 态 H 预警或不可测即 FAIL，别让度量只写进表格没人看。关闭问题用 `--resolution` 写清沉淀到哪条用例/规则（`--strict` 会拒绝「只改代码」的关闭）。
 10. **TDD 工艺纪律（语言无关）**：开工前在规格卡/任务卡列 Test List，一次只让一个测试红；RED 必须亲眼看到「因目标行为缺失」而失败（编译/解析/占位失败也算合法红灯），**红灯期间不得改生产代码**（绿灯棘轮：实验失败先回绿灯再补测）；GREEN 取最小改动并按把握换挡（Obvious / Fake It / Triangulation / One to Many，连续意外红灯立即降档）；REFACTOR 消除测试与代码之间及实现内部的重复才算闭环。提交前全绿（Clean Check-in），禁止注释/跳过/放宽测试凑绿；测试充分性按风险定价（写测试直到恐惧变成无聊），删测试须满足「额外信心或讲清另一场景」双标准。细则 → `references/tdd-craft.md`。
 11. **SDD / BDD 工艺纪律（语言无关）**：规格是唯一事实源——每条需求有稳定 ID、可判定的验收标准与验证方法，存量系统只写 delta 规格（现行事实 → 本次变更 → 不变式），规格变更走 CR 并同步验收用例（细则 → `references/sdd-craft.md`）。业务行为用「规则 + 示例」与 Given/When/Then 场景写成可执行验收，与需求 ID 绑定并保持活文档；BDD 不替代单元级红绿重构，规格、场景与实现不一致即停（细则 → `references/bdd-craft.md`）。
+12. **判据强度与负向证明（A2 判据可证伪）**：绿不是结论，绿只说明「有一条判据被满足了」。① **偷懒问**：把实现换成「什么都不做 / 返回空 / 吞掉错误」，这条判据还绿吗？绿即太弱，先加判据再谈完成；覆盖要分「返回值 / 状态与副作用 / 错误路径 / 顺序与次数」四项交代。② **负向证明**：任何「已修 / 已加锁」的声明必须附一次定向破坏——改一处、跑同一条命令、看到**点名文件与行号的那条**失败信息、再还原并复跑绿；只看到 `rc≠0`、或只跑了一遍没报错，都不算。③ **工具上限不是结论**：超时、`skipped`、`checked: 0`、空集合、`--no-*` 关掉的步骤一律记「没看」而不是「通过」，且必须在交付里念出「本轮没覆盖什么」。④ **放宽判据 = 改需求**：跳过/`xfail`/把 `assert_eq` 改 `assert_true`/加容差/改基线/重试到绿/收紧前置条件让输入变成「调用方违约」，全部进逃逸口清单，非用户明确要求不得使用。⑤ **可信基三行**：结论依赖哪些假设、哪条是本周新加、假设失效时哪条判据先坏（细则 → `references/judgement-strength.md`）。
 
 ## 二、路由（按不确定性与影响半径裁剪）
 
@@ -188,6 +189,7 @@ INIT → DISCOVER → SPECIFY → PLAN → TASK → RED → GREEN → REFACTOR
 - 需要 TDD 微循环手感、变绿换挡、测试取舍与提交前自查 → `references/tdd-craft.md`（语言无关）
 - 需要 SDD 规格写法、验收判据、delta 规格与可追踪矩阵 → `references/sdd-craft.md`（语言无关）
 - 需要 BDD 行为场景、规则 + 示例表与可执行验收分层 → `references/bdd-craft.md`（语言无关）
+- **判据太弱 / 门是绿的可没人看过 / 要不要现在加锁 → `references/judgement-strength.md`**（偷懒问与敌意问、负向证明六条、把 `skipped` 与 `checked: 0` 记成「没看」、逃逸口清单、可信基三行；来自 Rattle 的验证方法论）
 
 ## 九、理论内核（测试系统理论，随 Skill 分发）
 
@@ -410,6 +412,8 @@ JSON 对应 `tuneReview{status, reviews, rollbackCandidates, escalations, inacti
 **churn 要会过期**。台账里的旧取值永远躺在文件里，若永久累计，**修好之后这个项目也会一直 churn**——那等于把「已处置」的历史当成「还没完」的证据，和伪造历史一样坏，只是方向相反。判据只看近 `CHURN_WINDOW_DAYS=28` 天的观测；越过窗口的按 `not-in-effect` + `persistedDays` 处理（「一直没修」），而不是「反复被改」。
 
 **结论不许无处置地变好**。前面几条都在管「有人改文件」，这条管**没人改文件**：上周判 `rollback-needed`，这周判 `effective`，中间没有任何 `rollback`/`rebuild`/`apply` 记录。报告上一切正常，没人会问「是什么让它变好的」，而答案通常只有两种——① 有人手改了状态文件（那么下一次它就是新的 churn）；② 观测被换了（那么绿是假的）。所以复核结论必须**按周留史**（`.csiv/threshold-review.jsonl`，只存摘要、同日同结论去重、`REVIEW_KEEP=120`），由巡检每轮落账；同一 `changedAt` 上次坏（`rollback-needed`/`escalate`/`state-churn`/`not-in-effect`）、这次好（`effective`/`marginal`/`superseded`/`unreviewed-chain`）、且日志里没有更晚的处置时，判 `unexplainable-recovery`（`--review` 退 3）并给该结论打 `verdictJump={"from","to"}`，成熟度同步计入 `pending-action` 拦升档。**颜色只能由证据改变，不能由文件改变**；有据可查的变好（存在更晚的 `rollback`/`rebuild`/`appliedBy=scripts/调参.py`）一律放过——见红就报会训练出「这个告警可以忽略」。
+
+**变好也要给嫌疑人；证据被剪短了要先说**。判出「无处置地变好」之后只说「先查是谁改的」，等于把排查原样退回给人——变绿有两个候选文件，而且不是同一个：阈值状态（有人改阈值）与观测数据（有人补录/删段/换数据源）。所以 `verdictJump` 必须附**两份取证**（两文件的 mtime、最后一次改动它的提交与作者、工作区是否还有未提交改动），巡检直接点名可疑写入者。另一半更隐蔽：阈值一个字都没改，均值却因为「少了三周难看的记录」而变好——`_obs_rewind_check()` 拿上周结论史里的观测指纹（`weeks`/`lastAt`/`lastH`）与当下比，只报**变少**与**最后一期往后退**（正常累积不报，见涨就报等于每周一次假红），命中即判 `observationRewind`：**证据变少时，任何「变好」都不可信**，先补回历史再谈结论。
 
 **多档全貌：被判的只有本档，但别档的状态必须先看见**。纪律是「换档位不许拿别档的调整判本档」，实现上很容易走成另一头——眼睛只盯本档，别档的调整烂在盘里没人管。`slots_overview()` 逐档给出 `{adjusted, lastChangedAt, hasSlot, inEffect, thresholds}`，周报固定一行：
 

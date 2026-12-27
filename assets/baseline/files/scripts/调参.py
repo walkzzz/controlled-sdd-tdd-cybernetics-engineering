@@ -644,6 +644,13 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
     chain = [r for r in reviews if r["status"] == "unreviewed-chain"]
     short = [r for r in reviews if r["status"] == "insufficient-post"]
     recovered = _recovery_check(project, reviews, log)
+    rewind = _obs_rewind_check(project)
+    if recovered:
+        # 只说「先查是谁改的」等于把排查原样退回给人；变好也要给到具体文件与提交。
+        sp = recovery_suspects(project)
+        for r in reviews:
+            if r.get("verdictJump"):
+                r["recoverySuspects"] = sp
     if need:
         status = "rollback-needed" if any(r["status"] == "rollback-needed" for r in need) else "escalate"
     elif churn:
@@ -672,6 +679,7 @@ def review_adjustments(project: Path, risk: Optional[str] = None,
             "inactive": [r["changedAt"] for r in inactive],
             "churns": [r["changedAt"] for r in churn],
             "recovered": recovered,
+            "observationRewind": rewind,
             "unreviewedChain": [r["changedAt"] for r in chain]}
 
 
@@ -707,6 +715,7 @@ def record_review(project: Path, rev: Dict[str, Any]) -> Dict[str, Any]:
     rows = review_history(project)
     at = str(rev.get("at") or _now_iso())
     entry = {"at": at, "risk": rev.get("risk"), "status": rev.get("status"),
+             "obs": _obs_fingerprint(project),
              "reviews": [{"changedAt": r.get("changedAt"), "status": r.get("status"),
                           "source": r.get("source")}
                          for r in (rev.get("reviews") or [])
@@ -760,6 +769,106 @@ def _recovery_check(project: Path, reviews: List[Dict[str, Any]],
             r["verdictJump"] = {"from": prev, "to": cur}
             out.append({"changedAt": at, "from": prev, "to": cur})
     return out
+
+
+def _obs_fingerprint(project: Path) -> Dict[str, Any]:
+    """观测史指纹：周数 + 最后一期的 `at`/`H`。
+
+    为什么需要它：判「结论无处置地变好」时，第二种可能就是**观测被换了**——
+    删掉几周难看的记录，均值自然变好，而阈值一个字都没改。光看「这周判绿」看不见这件事，
+    必须把「上周有几周数据」和「这周有几周数据」放在一起比。
+    """
+    p = project / ".csiv" / "metrics.json"
+    out: Dict[str, Any] = {"weeks": None, "lastAt": None, "lastH": None}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:                              # noqa: BLE001 - 读不到就如实报 None，不猜
+        out["unreadable"] = True
+        return out
+    h = doc.get("history") if isinstance(doc, dict) else None
+    if isinstance(h, list):
+        out["weeks"] = len(h)
+        if h and isinstance(h[-1], dict):
+            out["lastAt"] = h[-1].get("at")
+            out["lastH"] = h[-1].get("H")
+    return out
+
+
+def _obs_rewind_check(project: Path,
+                      hist: Optional[List[Dict[str, Any]]] = None) -> Optional[Dict[str, Any]]:
+    """观测史被截短：上次结论史记着 8 周、这次只剩 3 周 —— 绿是「少看了几期」换来的。
+
+    只报**变少**与**最后一期往后退**，不报「变多」：变多是正常的每周累积。
+    也不做归因：可能有人清库重建、可能换了数据源——两种都必须先说出来，
+    因为在这之后的所有结论（不只是阈值那一条）都建立在更少的证据上。
+    """
+    hist = hist if hist is not None else review_history(project)
+    prev = next((r.get("obs") for r in reversed(hist) if isinstance(r.get("obs"), dict)), None)
+    cur = _obs_fingerprint(project)
+    if not isinstance(prev, dict) or cur.get("weeks") is None:
+        return None
+    pw, cw = prev.get("weeks"), cur.get("weeks")
+    pa, ca = prev.get("lastAt"), cur.get("lastAt")
+    dropped = isinstance(pw, int) and isinstance(cw, int) and cw < pw
+    rewound = bool(pa) and bool(ca) and str(ca) < str(pa)
+    if not (dropped or rewound):
+        return None
+    return {"from": prev, "to": cur, "droppedWeeks": (pw - cw) if dropped else 0,
+            "note": "观测史被截短（%s 周 -> %s 周，最后一期 %s -> %s）：更少的证据当然更容易变绿——"
+                    "先补回历史，再谈任何阈值结论"
+                    % (pw, cw, pa or "—", ca or "—")}
+
+
+def _git_forensics(project: Path, rel: str) -> Dict[str, Any]:
+    """单个文件的取证：mtime + 最后一次改动它的提交 + 工作区是否还有未提交改动。"""
+    out: Dict[str, Any] = {"file": rel, "mtime": None, "commit": None, "dirty": None}
+    f = project / rel
+    try:
+        if f.exists():
+            out["mtime"] = datetime.fromtimestamp(f.stat().st_mtime, timezone.utc) \
+                .strftime("%Y-%m-%dT%H:%M:%SZ")
+        lg = subprocess.run(["git", "-C", str(project), "log", "-1",
+                             "--format=%h%x09%an%x09%ad%x09%s", "--date=iso", "--", rel],
+                            capture_output=True, text=True, timeout=10)
+        if lg.returncode == 0:
+            line = (lg.stdout or "").strip()
+            if line:
+                parts = line.split("\t")
+                out["commit"] = {"sha": parts[0],
+                                 "author": parts[1] if len(parts) > 1 else None,
+                                 "date": parts[2] if len(parts) > 2 else None,
+                                 "subject": parts[3] if len(parts) > 3 else None}
+                st = subprocess.run(["git", "-C", str(project), "status", "--porcelain", "--", rel],
+                                    capture_output=True, text=True, timeout=10)
+                if st.returncode == 0:
+                    out["dirty"] = bool((st.stdout or "").strip())
+            else:
+                out["commit"] = "none"
+    except Exception:                              # noqa: BLE001 - 取证失败只留 mtime，不冒充「没问题」
+        pass
+    return out
+
+
+def recovery_suspects(project: Path) -> Dict[str, Any]:
+    """「变好」也要给嫌疑人：谁最后动了阈值状态、谁最后动了观测数据。
+
+    churn 的取证回答「谁在改阈值」；这一条回答「谁让结论变绿」。两者不是同一个文件：
+    变绿更常见的原因是**观测侧**被动过（补录、删段、换数据源），所以两个文件都要看。
+    """
+    th = _git_forensics(project, ".csiv/thresholds.json")
+    ob = _git_forensics(project, ".csiv/metrics.json")
+    bits: List[str] = []
+    for label, x in (("阈值状态", th), ("观测数据", ob)):
+        c = x.get("commit")
+        if isinstance(c, dict):
+            bits.append("%s最后来自提交 %s（%s）%s"
+                        % (label, c.get("sha"), c.get("author"),
+                           "，且工作区还有未提交改动" if x.get("dirty") else ""))
+        elif c == "none":
+            bits.append("%s从未被提交过（只看 mtime %s）" % (label, x.get("mtime") or "—"))
+        else:
+            bits.append("%s无从取证（只能看 mtime %s）" % (label, x.get("mtime") or "—"))
+    return {"thresholds": th, "observation": ob, "note": "；".join(bits)}
 
 
 def _churn_gate(project: Path, risk: str) -> Optional[Dict[str, Any]]:

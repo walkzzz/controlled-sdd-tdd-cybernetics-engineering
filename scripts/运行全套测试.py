@@ -2929,6 +2929,104 @@ def test_tune_suspects():
         actual='%s %s' % (r['exit_code'], sp.get('status')))
 
 
+def test_tune_obs_rewind():
+    """RVH-003 + OBR-001..002：「变好」也要给嫌疑人；观测史被截短必须先说出来（v1.46.0）。
+
+    1.45 判出了「结论无处置地变好」，但只说「先查是谁改的」等于把排查原样退回给人。
+    变绿有两个候选文件：阈值状态（有人改阈值）和观测数据（有人删了几周难看的记录）。
+    第二种更隐蔽：阈值一个字都没改，均值却因为「少了三期」而变好——阈值侧取证看不见它。
+    """
+    tune = SKILL / 'scripts' / '调参.py'
+    pt = _load_script('巡检.py')
+    mo = _load_script('成熟度.py')
+    tune_mod = _load_script('调参.py')
+
+    B4 = {"c": 0.80, "e": 0.08, "tfb": 10.0, "f": 0.02}
+    A4 = {"c": 0.75, "e": 0.10, "tfb": 15.0, "f": 0.025}
+    CH = "2026-11-01T00:00:00Z"
+
+    def _mk(p, weeks, last):
+        (p / '.csiv').mkdir(parents=True, exist_ok=True)
+        (p / '.csiv' / 'thresholds-log.jsonl').write_text(json.dumps(
+            {"schema": 1, "status": "relax", "risk": "b2b", "before": B4, "thresholds": A4,
+             "changedAt": CH, "basis": "连续两周上升"}, ensure_ascii=False) + "\n",
+            encoding='utf-8', newline='\n')
+        _wj(p / '.csiv' / 'thresholds.json', {"schema": 1, "risk": "b2b",
+                                             "thresholds": A4, "before": B4, "changedAt": CH})
+        # 调整发生在 11-01，观测必须都在其后、且按周铺开（2 周才算得出有效/无效）
+        hist = [{"at": "2026-11-%02dT00:00:00Z" % (8 + 7 * i), "week": "2026-W%02d" % (45 + i),
+                 "H": 0.20, "band": "healthy", "c": 0.86, "e": 0.05, "tfb": 8.0, "f": 0.01}
+                for i in range(weeks)]
+        _wj(p / '.csiv' / 'metrics.json', {"schema": 1, "history": hist})
+        assert last
+
+    def _rev(p, rows):
+        (p / '.csiv' / 'threshold-review.jsonl').write_text(
+            "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows),
+            encoding='utf-8', newline='\n')
+
+    # RVH-003：判出「无处置地变好」时，必须把两个候选文件的取证一并给出
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, 2, True)
+        _rev(p, [{"at": "2026-11-20T00:00:00Z", "risk": "b2b", "status": "rollback-needed",
+                  "reviews": [{"changedAt": CH, "status": "rollback-needed", "source": None}]}])
+        o = tune_mod.review_adjustments(p, 'b2b')
+        rv = o['reviews'][0]
+        sp = rv.get('recoverySuspects') or {}
+        it = pt.inspect(p, 'b2b', no_drift_record=True)
+        det = next((f['detail'] for f in it['findings']
+                    if f['item'] == '复核结论无处置地变好'), '')
+    rec('RVH-003', '调参·结论留史',
+        'verdictJump 必须附 recoverySuspects（阈值状态 + 观测数据两份取证），巡检直接点名可疑写入者',
+        bool(rv.get('verdictJump')) and bool(sp.get('thresholds')) and bool(sp.get('observation'))
+        and bool(sp.get('note')) and '可疑写入者' in det,
+        {'jump': rv.get('verdictJump'), 'note': (sp.get('note') or '')[:40],
+         'has_detail': bool(det)},
+        expected='verdictJump + 两份取证 + 巡检点名',
+        actual='jump=%s note=%s' % (bool(rv.get('verdictJump')), bool(sp.get('note'))))
+
+    # OBR-001：上次结论史记着 8 周、现在只剩 2 周 -> 观测史被截短（进偏差 + 拦升档）
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, 2, True)
+        _rev(p, [{"at": "2026-11-20T00:00:00Z", "risk": "b2b", "status": "effective",
+                  "obs": {"weeks": 8, "lastAt": "2026-11-20T00:00:00Z", "lastH": 0.20},
+                  "reviews": [{"changedAt": CH, "status": "effective", "source": None}]}])
+        o = tune_mod.review_adjustments(p, 'b2b')
+        it = pt.inspect(p, 'b2b', no_drift_record=True)
+        disc = (mo.assess(p).get('thresholdDiscipline') or {})
+    rec('OBR-001', '调参·观测回退',
+        '观测史从 8 周掉到 2 周 -> observationRewind（进偏差「观测史被截短」+ 成熟度拦升档）',
+        isinstance(o.get('observationRewind'), dict)
+        and o['observationRewind'].get('droppedWeeks') == 6
+        and any(f['item'] == '观测史被截短' for f in it['findings'])
+        and disc.get('observationRewind') == 1
+        and disc.get('status') == 'pending-action',
+        {'drop': (o.get('observationRewind') or {}).get('droppedWeeks'),
+         'items': [f['item'] for f in it['findings']], 'disc': disc.get('status')},
+        expected='droppedWeeks=6 / 偏差含该项 / pending-action',
+        actual='%s %s' % ((o.get('observationRewind') or {}).get('droppedWeeks'),
+                          disc.get('status')))
+
+    # OBR-002：正常累积（2 周 -> 3 周）不许报：见涨就报等于每周一次假红，人很快就不看了
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d)
+        _mk(p, 3, True)
+        _rev(p, [{"at": "2026-11-20T00:00:00Z", "risk": "b2b", "status": "effective",
+                  "obs": {"weeks": 2, "lastAt": "2026-11-02T00:00:00Z", "lastH": 0.20},
+                  "reviews": [{"changedAt": CH, "status": "effective", "source": None}]}])
+        o = tune_mod.review_adjustments(p, 'b2b')
+        it = pt.inspect(p, 'b2b', no_drift_record=True)
+    rec('OBR-002', '调参·观测回退',
+        '观测史正常增长（2 -> 3 周）-> 不报 observationRewind，也不进偏差',
+        o.get('observationRewind') is None
+        and not any(f['item'] == '观测史被截短' for f in it['findings']),
+        {'rewind': o.get('observationRewind'), 'items': [f['item'] for f in it['findings']]},
+        expected='None / 无该项偏差',
+        actual=str(o.get('observationRewind')))
+
+
 def test_maturity_threshold_discipline():
     """TMD-001..004：M4「按逃逸率调阈值」要证据，不是「调过阈值」。
 
@@ -5354,6 +5452,7 @@ def main():
     test_gate_effect()
     test_tune_thresholds()
     test_tune_suspects()
+    test_tune_obs_rewind()
     test_patrol_tune_review()
     test_structure_and_wiring()
     test_patrol()

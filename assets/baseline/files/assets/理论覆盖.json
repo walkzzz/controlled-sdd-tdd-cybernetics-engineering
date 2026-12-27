@@ -844,6 +844,21 @@
         "TNR-010",
         "TMD-009"
       ]
+    },
+    {
+      "id": "TUNEOBSREWIND",
+      "kind": "治理",
+      "title": "变好也要给嫌疑人；观测史被截短必须先说出来：verdictJump 附 thresholds.json 与 metrics.json 两份取证（mtime / 最后一次改它的提交与作者 / 工作区是否未提交），巡检点名可疑写入者；结论史存观测指纹 {weeks,lastAt,lastH}，周数变少或最后一期回退即 observationRewind（进偏差 + 拦升档），正常累积不报",
+      "impl": [
+        "scripts/调参.py",
+        "scripts/巡检.py",
+        "scripts/成熟度.py"
+      ],
+      "cases": [
+        "RVH-003",
+        "OBR-001",
+        "OBR-002"
+      ]
     }
   ]
 }

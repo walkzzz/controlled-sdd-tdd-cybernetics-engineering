@@ -234,6 +234,7 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
     chain = [r for r in (rev.get("reviews") or []) if r.get("status") == "unreviewed-chain"]
     churn = [r for r in (rev.get("reviews") or []) if r.get("status") == "state-churn"]
     recovered = [r for r in (rev.get("reviews") or []) if r.get("verdictJump")]
+    rewound = 1 if isinstance(rev.get("observationRewind"), dict) else 0
     if not real:
         return out
     without = [a for a in real if not str(a.get("basis") or "").strip()]
@@ -247,7 +248,7 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
         status = "no-basis"
         note = ("%d 次调整没写依据：没有依据的调整两周后无法判断该保留还是回滚，"
                 "等于把阈值当心情" % len(without))
-    elif pending or inactive or churn or recovered:
+    elif pending or inactive or churn or recovered or rewound:
         status = "pending-action"
         bits = []
         if pending:
@@ -263,6 +264,8 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
             bits.append("%d 次复核结论在没有任何处置的情况下从坏变好（%s）——先查是谁改的，"
                         "这条不算数"
                         % (len(recovered), "、".join(str(r.get("changedAt")) for r in recovered[:3])))
+        if rewound:
+            bits.append("观测史被截短：所有结论都建立在更少的证据上——先补回历史")
         note = ("；".join(bits) + "：升档前必须先回滚/升级/重建，"
                 "否则「按逃逸率调阈值」这句话没有兑现")
     elif real and len(done) == len(real) and all(r.get("status") == "effective" for r in done):
@@ -287,7 +290,7 @@ def threshold_discipline(project: Path) -> Dict[str, Any]:
     return {"status": status, "adjusted": len(real), "reviewed": len(done),
             "unreviewed": len(waiting), "withoutBasis": len(without),
             "notInEffect": len(inactive), "unreviewedChain": len(chain), "churn": len(churn),
-            "unexplainedRecovery": len(recovered),
+            "unexplainedRecovery": len(recovered), "observationRewind": rewound,
             "pendingAction": [r.get("changedAt")
                               for r in pending + inactive + churn + recovered], "note": note}
 

@@ -528,11 +528,13 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                              "basis": "控制律③：同一处分歧复发=根因没除，不是检查不够"})
         elif rv.get("verdictJump"):
             jp = rv["verdictJump"]
+            spv = (rv.get("recoverySuspects") or {}).get("note") or "取证不可用"
             findings.append({"item": "复核结论无处置地变好",
                              "detail": "%s 上次判 %s、这次判 %s，其间没有任何 rollback/rebuild/apply 记录："
                                        "这不是修好了，是没有证据证明是谁让它变绿的——要么有人手改了状态文件，"
-                                       "要么观测被换了（绿是假的）。先查是谁改的，再谈这条调整算不算数"
-                                       % (rv.get("changedAt"), jp.get("from"), jp.get("to")),
+                                       "要么观测被换了（绿是假的）。先查是谁改的，再谈这条调整算不算数。"
+                                       "可疑写入者：%s"
+                                       % (rv.get("changedAt"), jp.get("from"), jp.get("to"), spv),
                              "basis": "公理 2/3：颜色只能由证据改变，不能由文件改变"})
         elif rv.get("status") == "unreviewed-chain":
             findings.append({"item": "调整链未验证",
@@ -567,6 +569,13 @@ def inspect(project: Path, risk: str, layers_raw: Optional[Dict[str, Any]] = Non
                                    % ((mat.get("thresholdDiscipline") or {}).get("withoutBasis") or 0),
                          "basis": "附录 B.1：每次调整留档"})
 
+    # 「观测史被截短」不是某一条调整的问题，而是**所有结论**的地基问题：证据少了，颜色自然好看。
+    # 所以它单独成一条，不挂在某条调整下面。
+    rew = tune.get("observationRewind")
+    if isinstance(rew, dict) and rew:
+        findings.append({"item": "观测史被截短",
+                         "detail": rew.get("note") or "观测史变短：先补回历史，再谈结论",
+                         "basis": "公理 2：测试只能证伪——证据变少时，任何「变好」都不可信"})
     entries = [h for h in (doc.get("history") or []) if isinstance(h, dict)]
     val_entries = [h for h in entries
                    if any(h.get(k) is not None for k, _, _ in SERIES)]
