@@ -1,5 +1,5 @@
 {
-  "generated": "2026-12-27T01:27:29Z",
+  "generated": "2026-12-27T01:30:20Z",
   "skill": "controlled-sdd-tdd-cybernetics-engineering",
   "files": {
     "assets/ratchet-baseline.json": "e3d2d3dd06615a6cedb2ee7f6b9ac38998f4674739f66d52a82aaeea081786ba",
@@ -60,6 +60,6 @@
     "scripts/采集.py": "43e9ef8f0e233c88eebacf28a38bd586938323ff93da244d5bacd35217c5fd68",
     "scripts/隔离.py": "4015987d2a14d1563f206545794dfce77164b07c422e08736217c4bef0f6b6d6",
     "SKILL.md": "ad1026bdce61178b3dc2481303b8ca89fa7868b5f90ab41598d273f87db5e55c",
-    "变更记录.md": "b3f78e90b5a41f4f17846eb0b7abdcab3812cab5a34672c7b84a99aa8d67099a"
+    "变更记录.md": "7ecc9de947561906fce8fd86b49d37b71115503ed83e749e96a68e761a77e69a"
   }
 }
